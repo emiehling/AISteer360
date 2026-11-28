@@ -5,7 +5,8 @@ extra. The engines boot `JackFram/llama-68m`, which is not in the CI model set. 
 or bfloat16 only, and the engines that serve adapters run in bfloat16 with LoRA layers on the adapters' modules only
 (`lora_target_modules`), which scoring under an adapter needs. Their scores are compared with float32 Hugging Face
 references at a tolerance that covers bfloat16 rounding, and each adapter is identified by the reference that is
-closest to its scores.
+closest to its scores. One test runs an adapter together with a state control that the vLLM-Hook plugin applies, on
+one engine with `hook_plugin` and `enable_lora`.
 """
 import pytest
 
@@ -29,6 +30,8 @@ from steerability.algorithms.core.protocol import Protocol  # noqa: E402
 from steerability.algorithms.core.recipe import BASELINE, Recipe, entry  # noqa: E402
 from steerability.algorithms.core.store import Store  # noqa: E402
 from steerability.algorithms.core.sweeps import PipelineFactory  # noqa: E402
+from steerability.algorithms.state_control.caa.control import CAA  # noqa: E402
+from steerability.algorithms.state_control.common.steering_vector import SteeringVector  # noqa: E402
 from steerability.algorithms.structural_control.load_lora.control import LoadLoRA  # noqa: E402
 from steerability.backends.vllm import VLLMBackend  # noqa: E402
 
@@ -141,3 +144,32 @@ def test_an_engine_in_float32_refuses_an_adapter_and_keeps_serving_requests_with
     finally:
         backend.release()
     assert result.output.output_ids.numel() > 0
+
+
+def test_an_adapter_and_a_state_control_apply_together_on_a_plugin_engine(tmp_path):
+    lora = entry(LoadLoRA, path=_write_adapter(tmp_path / "adapter", seed=1), base_model=TINY_MODEL)
+    hidden = AutoModelForCausalLM.from_pretrained(TINY_MODEL).config.hidden_size
+    generator = torch.Generator().manual_seed(5)
+    vector = SteeringVector(model_type="llama", directions={1: 4.0 * torch.randn(1, hidden, generator=generator)})
+    caa = entry(CAA, steering_vector=vector, layer_id=1, multiplier=6.0)
+    spec = BackendSpec(
+        kind="vllm",
+        model=TINY_MODEL,
+        options={"hook_plugin": True, "engine_kwargs": {**ENGINE_KWARGS, "dtype": "bfloat16"}},
+    )
+    factory = PipelineFactory(
+        protocol=Protocol.create(model=TINY_MODEL, backend=spec),
+        store=Store.open(root=tmp_path / "store"),
+        device_map=None,
+    )
+    recipes = {"base": (), "adapter": (lora,), "control": (caa,), "both": (lora, caa)}
+    texts = {}
+    try:
+        for name, entries in recipes.items():
+            with factory.steered(recipe=Recipe(entries=entries) if entries else BASELINE) as steered:
+                texts[name] = steered.pipeline.generate(text=PROMPT, max_new_tokens=8, do_sample=False)
+    finally:
+        factory.release()
+    assert factory.stats.engine_boots == 1
+    assert texts["adapter"] != texts["base"] and texts["control"] != texts["base"]
+    assert texts["both"] != texts["adapter"] and texts["both"] != texts["control"], texts
