@@ -1,4 +1,4 @@
-"""The formality objective of the optimization experiments and the contrastive pairs of its CAA vector.
+"""The formality objective of the `formality_gsm8k` study and the contrastive pairs of its CAA vector.
 
 `formality_benchmark()` is a `PromptBenchmark` of 2,100 short messaging prompts (14 recipients, 50 messages, and 3
 phrasings), scored by a RoBERTa formality ranker (`formality_score`). `PAIRS` are the formal and casual examples the

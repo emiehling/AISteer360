@@ -4,11 +4,11 @@ The optimization package (`steerability.optimization`) searches over steering pi
 behavior-score gain while each capability benchmark's accuracy stays within a fixed margin of the unsteered model. The
 chosen pipelines are then certified once on held-out items.
 
-A decision in a study is never judged on the items it was made on. The position of a steering strength is chosen on
-one block of items and judged on another. Candidates are compared on search items, and the finalists are certified on
-held-out items. In this guide we define a study and evaluate candidates, then run a search and certify the result. The
-guide uses the benchmarks, protocols, and recipes described in
-[Evaluate steering pipelines](evaluate_steering_pipelines.md).
+Unless a study runs under `allow_infeasible`, a decision is never judged on the items it was made on. The position of a
+steering strength is chosen on one block of items and judged on another. Candidates are compared on search items, and
+the finalists are certified on held-out items. In this guide we define a study and evaluate candidates, then run a
+search and certify the result. The guide uses the benchmarks, protocols, and recipes described in [Evaluate steering
+pipelines](evaluate_steering_pipelines.md).
 
 ## Benchmarks and pools
 
@@ -304,18 +304,6 @@ evaluation begins or when a phase ends. The call whose result completed a round 
 re-scoring starts, and an engine that times its calls (such as OpenEvolve) does not count the re-scoring against that
 call.
 
-The terms of the toolkit correspond to those of other search tools as follows:
-
-| Toolkit | Bayesian tools (Optuna, Ax) | OpenEvolve | HyperAgents |
-| --- | --- | --- | --- |
-| space | search space of distributions | program format and system message | files the meta agent may edit |
-| candidate | trial | program | generation, stored as a patch |
-| structure | root choice with child parameters | text in the program; islands keep kinds apart | whatever the agent writes |
-| initial candidates, initial population | enqueued trials; trials added from earlier results | `initial_program`, `island_initial_programs`, checkpoint | initial node, `resume_from` |
-| evaluation | objective value or trial state | evaluator returning metrics and artifacts | domain harness |
-| stages 0 to 3 | pruning | cascade | staged evaluation |
-| archive | trial storage | program database | `archive.jsonl` with parent selection |
-
 ### Proposers
 
 The `GridProposer` enumerates every combination of discrete proposer axes, and the `RandomProposer` draws a structure
@@ -329,9 +317,21 @@ candidates at a time, prepares their fits together, and evaluates them in order.
 ### OpenEvolve
 
 The `OpenEvolveEngine` (in `steerability.optimization.search.openevolve`, with the `optimize` extra) searches with
-[OpenEvolve](https://github.com/codelion/openevolve), which evolves the candidate programs with a language model. Each
-program is one JSON object between OpenEvolve's block markers. OpenEvolve runs in a subprocess, and its evaluator calls
-an `EvaluationService` that serves the session over a local socket.
+[OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve), which evolves the candidate programs with a
+language model. Each program is one JSON object between OpenEvolve's block markers. OpenEvolve runs in a subprocess, and
+its evaluator calls an `EvaluationService` that serves the session over a local socket.
+
+The terms of the toolkit correspond to those of OpenEvolve as follows:
+
+| Toolkit | OpenEvolve |
+| --- | --- |
+| space | program format and system message |
+| candidate | program |
+| structure | text in the program; islands keep kinds apart |
+| initial candidates, initial population | `initial_program`, `island_initial_programs`, checkpoint |
+| evaluation | evaluator returning metrics and artifacts |
+| stages 0 to 3 | cascade |
+| archive | program database |
 
 Each island of the run begins from one member of the engine's initial population (`initial_population`) and stays on
 its structure. For each structure, the initial population contains the best accepted candidates in the archive, then
@@ -483,20 +483,17 @@ vllm_protocol = Protocol.create(
 
 The `max_lora_rank` option bounds the rank of the adapters (32 covers both values of `r`). The `lora_target_modules`
 option lists the modules that get LoRA layers. It must cover the modules that the adapters change (`["q_proj",
-"v_proj"]` is the default `target_modules` of the TRL wrappers) and leave out `lm_head`, since a batch of scoring
-requests under an adapter can otherwise stop the engine. A candidate whose adapter the engine cannot serve is rejected
-with the reason `unsupported`. The `check_space` function gives the structures whose default positions the engine cannot
-serve.
+"v_proj"]` is the default `target_modules` of the TRL wrappers) and leave out `lm_head`, which scoring under an adapter
+requires. A candidate whose adapter the engine cannot serve is rejected with the reason `unsupported`. The `check_space`
+function gives the structures whose default positions the engine cannot serve.
 
 Note that vLLM applies adapters in float16 or bfloat16 only, and an engine whose dtype option is float32 cannot serve
-them. A greedy study that searches adapters on this backend can therefore stop at the noise floor check of the
-baseline, and the in-process backend in float32 is then an alternative.
+them.
 
 Items of a study benchmark that are used as training data belong in the study's `fit_item_ids`, like the data of any
-other fit, since the study cannot see inside a dataset. A loader entry (`LoadLoRA`, `LoadCheckpoint`) is identified by
-its path. The study therefore assumes that an adapter or checkpoint directory given in a template does not change while
-its store is in use. A certificate records the content of the weights at certification, and the bundle of a loader
-refers to its path.
+other fit. A loader entry (`LoadLoRA`, `LoadCheckpoint`) is identified by its path, and the directory at that path must
+not change while its store is in use. A certificate records the content of the weights at certification, and the bundle
+of a loader refers to its path.
 
 The `max_fit_seconds` argument of `run_study` limits the time of each training. A training whose entry a new interpreter
 can rebuild then runs in a child process, which is stopped at the limit. The candidate of a stopped training is recorded
@@ -508,9 +505,7 @@ that pins its data (`from steerability.spipe import DataRef`), i.e., a file with
 identified by the reference and not by the data.
 
 Note that a training runs inside an evaluation stage, and the deadline of an `OpenEvolveEngine` stage does not interrupt
-it. For an `OpenEvolveEngine` phase over a structure that trains, `stage_timeout_seconds` must therefore cover one
-training and the screening of the candidate. Alternatively, the phase runs with `structural_fits=0` on the products that
-an earlier phase trained.
+it.
 
 ## Certification
 

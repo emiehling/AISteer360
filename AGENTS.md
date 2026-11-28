@@ -365,13 +365,13 @@ pipeline = SteeringPipeline(
   `BackendSpec.lora_rank_limit`), and only in float16 or bfloat16 (vLLM's LoRA kernels do not run in float32). `check()`
   verifies this for a control that serves an adapter (`lora_capacity`, with the rank its configuration gives), and the
   engine checks its dtype and a loaded adapter's rank when a session opens with the adapter. Scoring under an adapter
-  also needs `lora_target_modules` without `lm_head` (`lora_scoring`, at the score phase), since a batch of scoring
-  requests under an adapter can stop an engine whose head has a LoRA layer. An engine with `lora_target_modules` applies
-  only the adapter weights of the modules they cover (`BackendSpec.lora_modules_left_out`). `check()` therefore fails a
-  training whose `target_modules` list is not covered (`lora_coverage`), and the engine refuses a loaded adapter whose
-  weights change a module outside them. Each adapter gets a name and an id of its own (`adapter_identity`). `check()`
-  fails a second adapter in one pipeline. On `vllm-serve`, a session loads its adapter onto the server on first use, and
-  a checkpoint is served only when its path is the spec's `model`.
+  also needs `lora_target_modules` without `lm_head` (`lora_scoring`, at the score phase). An engine with
+  `lora_target_modules` applies only the adapter weights of the modules they cover
+  (`BackendSpec.lora_modules_left_out`). `check()` therefore fails a training whose `target_modules` list is not covered
+  (`lora_coverage`), and the engine refuses a loaded adapter whose weights change a module outside them. Each adapter
+  gets a name and an id of its own (`adapter_identity`), and a backend refuses a second adapter that resolves to a name
+  or an id it has given out. `check()` fails a second adapter in one pipeline. On `vllm-serve`, a session loads its
+  adapter onto the server on first use, and a checkpoint is served only when its path is the spec's `model`.
 - Declarative constrained decoding lowers to vLLM's native structured outputs on the default decode path. Under an
   enabled `DecodingDriver` a constraint or processor spec does not lower (the driver receives the in-process
   processor), and `check()` fails that combination on the engine kinds. Hidden-state capture (probe fitting and
@@ -1020,6 +1020,11 @@ Reference:
       Nina Panickssery, Nick Gabrieli, Julian Schulz, Meg Tong, Evan Hubinger, Alexander Matt Turner
       [https://arxiv.org/abs/2312.06681](https://arxiv.org/abs/2312.06681)
 ```
+
+An open point is not written into the codebase. A docstring, a comment, a message and a page of the documentation state
+what the code does and the rules a caller depends on. They do not state what is unmeasured, unverified, undiagnosed or
+planned, they give no advice for working around something the code does not do, and they do not refer to an experiment,
+a design note or a tool that the repository does not contain. Such a point is reported with the change that found it.
 
 A new method also needs its documentation surfaces updated: a reference page
 `docs/reference/algorithms/<category>_control/<method>.md` (copy the mkdocstrings block from an existing page), a nav

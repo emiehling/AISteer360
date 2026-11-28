@@ -689,9 +689,10 @@ class SteeringPipeline:
         """Return a generate-phase failure for each structural artifact that an engine backend cannot serve.
 
         An engine serves the last checkpoint, and the requests of one pipeline are served under one LoRA adapter, so
-        each enabled structural control after the first whose artifact is a LoRA adapter fails. A `"vllm-serve"` backend serves the model its server was started on,
-        so a checkpoint artifact fails unless its path is the spec's `model`. The artifacts are read from the
-        controls' configuration (`artifact_capability()` and `export_artifact()`).
+        each enabled structural control after the first whose artifact is a LoRA adapter fails. A `"vllm-serve"` backend
+        serves the model its server was started on, so a checkpoint artifact fails unless its path is the spec's
+        `model`. The artifacts are read from the controls' configuration (`artifact_capability()` and
+        `export_artifact()`).
 
         Args:
             spec: The backend spec.

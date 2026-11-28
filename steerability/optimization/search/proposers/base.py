@@ -57,12 +57,12 @@ class BaseProposer(SearchEngine):
     ) -> None:
         """Ask for candidates and have the session evaluate them until the session is exhausted.
 
-        Each batch has `settings.round_candidates` candidates. Their fits are prepared together, and each is
-        evaluated in order and told to the proposer. Before each `ask`, a round that is complete is followed by the
-        next (`StudySession.advance`), and `ask` reads the re-scored view (`StudySession.view`), which says whether a
-        new structural fit may run. The run stops when the session is
-        exhausted, when `ask` returns no candidate, or when a batch records no new result (every candidate was already
-        recorded, did not bind, or was stopped). The initial candidates are in the archive already, which `ask` reads.
+        Each batch has `settings.round_candidates` candidates. Their fits are prepared together, and each is evaluated
+        in order and told to the proposer. Before each `ask`, a round that is complete is followed by the next
+        (`StudySession.advance`), and `ask` reads the re-scored view (`StudySession.view`), which says whether a new
+        structural fit may run. The run stops when the session is exhausted, when `ask` returns no candidate, or when a
+        batch records no new result (every candidate was already recorded, did not bind, or was stopped). The initial
+        candidates are in the archive already, which `ask` reads.
 
         Args:
             session: The started session of the run.

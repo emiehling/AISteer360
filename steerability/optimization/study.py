@@ -457,11 +457,10 @@ class Study:
            of a `Choice`), since the product of a training is identified by the reference and not by the data.
         8. The protocol's backend can run every structure (`check_space`).
 
-        A warning is logged for a template with a solved axis that contains a control whose fit has no identity,
-        since such a control refits at every position. A warning is also logged for a continuous proposer axis of a
-        training entry (`training_entries`), since every draw of it is a training of its own. Whether the pools are
-        large enough is checked by
-        `StudySession.start` (`evidence.feasibility`), before and after the baseline is measured.
+        A warning is logged for a template with a solved axis that contains a control whose fit has no identity, since
+        such a control refits at every position. A warning is also logged for a continuous proposer axis of a training
+        entry (`training_entries`), since every draw of it is a training of its own. Whether the pools are large enough
+        is checked by `StudySession.start` (`evidence.feasibility`), before and after the baseline is measured.
 
         Args:
             store: The store the benchmarks are prepared on.

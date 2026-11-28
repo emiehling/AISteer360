@@ -30,8 +30,8 @@ class SearchEngine(ABC):
       says it may not proposes the trained values of a training entry only (`trained_values`).
     - The engine returns when `session.exhausted()` is true. It releases whatever it started (processes, the
       service) even when it raises an error.
-    - The engine may keep a private working copy of what it has learned (a population, a surrogate model), and the
-      archive stays the authoritative record.
+    - The engine may keep a private working copy of what it has learned (a population, a notes file), and the archive
+      stays the authoritative record.
     - The `initial_candidates` of `run` are the ones given to `run_study`, which has evaluated them before the first
       engine runs.
 

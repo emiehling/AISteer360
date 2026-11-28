@@ -346,11 +346,9 @@ class OpenEvolveEngine(SearchEngine):
 
     Each evaluation operation has a deadline of 90% of `stage_timeout_seconds`, which stops a long evaluation before
     OpenEvolve's own timeout does. A training or merge of a structural control runs inside a stage and is not
-    interrupted by a deadline (the `max_fit_seconds` of `run_study` stops a training in a child process). For a phase
-    over a structure that trains, `stage_timeout_seconds` must therefore cover one training plus screening, or the
-    phase runs with `structural_fits=0` on the products an earlier phase trained.
-    When OpenEvolve gives up on a call first, the result is still recorded, and a later proposal of the candidate is
-    a lookup. The numeric defaults follow OpenEvolve's own short-run examples and were not measured on a study.
+    interrupted by a deadline (the `max_fit_seconds` of `run_study` stops a training in a child process). When
+    OpenEvolve gives up on a call first, the result is still recorded, and a later proposal of the candidate is a
+    lookup.
 
     Args:
         run_dir: The run directory (programs, configuration, and OpenEvolve's output under `<run_dir>/openevolve`).
@@ -439,11 +437,11 @@ class OpenEvolveEngine(SearchEngine):
            session is then exhausted.
         4. A warning is logged for each structure in scope whose discrete proposer axes have fewer combinations than
            its share of the iterations, since a grid in an earlier phase covers it.
-        5. The run files are written, an `EvaluationService` serves the session, and the controller runs OpenEvolve
-           in a subprocess, which is terminated once the session is exhausted. When no new structural fit may run at
-           this point (`ArchiveView.fits_open`), each island's system message gives the trained values of its
-           structure's training entries as their only values. The service is stopped and its
-           counters are logged, also when a step raises an error.
+        5. The run files are written, an `EvaluationService` serves the session, and the controller runs OpenEvolve in a
+           subprocess, which is terminated once the session is exhausted. When no new structural fit may run at this
+           point (`ArchiveView.fits_open`), each island's system message gives the trained values of its structure's
+           training entries as their only values. The service is stopped and its counters are logged, also when a step
+           raises an error.
 
         Args:
             session: The started session of the run.

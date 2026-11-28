@@ -96,11 +96,11 @@ def lora_coverage(*, modules: Sequence[str]) -> SpecConstraint:
 def lora_scoring() -> SpecConstraint:
     """The backend configuration that an offline vLLM engine needs to score under a control's LoRA adapter.
 
-    A scoring request reads the log-probabilities of its prompt. A batch of such requests under an adapter can stop an
-    engine whose LoRA layers include the language-model head (vLLM 0.32). The `lora_target_modules` option of the spec's
-    `engine_kwargs` restricts the engine's LoRA layers to the modules it lists, and the engine checks at session open
-    that it covers the modules an adapter changes. The constraint holds on the other backend kinds, since the in-process
-    backend attaches the adapter to its model and a vLLM server's LoRA layers are set when the server starts.
+    A pipeline scores under an adapter on an offline engine only when the engine's LoRA layers leave out the
+    language-model head. The `lora_target_modules` option of the spec's `engine_kwargs` restricts the engine's LoRA
+    layers to the modules it lists, and the engine checks at session open that it covers the modules an adapter changes.
+    The constraint holds on the other backend kinds, since the in-process backend attaches the adapter to its model and
+    a vLLM server's LoRA layers are set when the server starts.
 
     Returns:
         The constraint on the spec of the score phase.

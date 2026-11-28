@@ -1,4 +1,5 @@
-"""Tests for weight changes in a study: the limits on structural fits and the weights of a certificate.
+"""Tests for weight changes in a study: the limits on structural fits and on the time of a training, the trained values
+a proposer is told, and the weights of a certificate.
 
 In the synthetic world a structural fit is a weights context other than `"base"` that the stub factory has not
 prepared or steered yet. The `LoadLoRA` entries below give these contexts, one structural fit per adapter path.

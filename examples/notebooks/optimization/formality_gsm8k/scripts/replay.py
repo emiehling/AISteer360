@@ -11,11 +11,10 @@ and of each other. The benchmarks serve the exported values and tokens with a st
 one was degenerate), and the factory steers nothing. The notebook `formality_gsm8k.ipynb` reads the export with
 `load_export` and the truth with `truth`, and builds the world of one replay with `build_world`.
 
-The study of a replay has one structure, the grid's CAA entry with `layer_id` as an unordered `Choice` and
-`multiplier` as an ordered `Choice`. The multiplier is the solved axis, or in `study.searched` with `--searched`. The
-margin is 5 points, and the settings are `Settings(round_candidates=5)` unless `--round-candidates` is given. Each
-replay runs `run_study`
-on a new store, with one search phase, and then `certify`. The phase's engine is a `GridProposer`, or a
+The study of a replay has one structure, the grid's CAA entry with `layer_id` as an unordered `Choice` and `multiplier`
+as an ordered `Choice`. The multiplier is the solved axis, or in `study.searched` with `--searched`. The margin is 5
+points, and the settings are `Settings(round_candidates=5)` unless `--round-candidates` is given. Each replay runs
+`run_study` on a new store, with one search phase, and then `certify`. The phase's engine is a `GridProposer`, or a
 `RandomProposer` seeded with the replay's seed with `--proposer random`, which visits the layers in no fixed order when
 `--max-generations` stops a search early.
 
@@ -25,11 +24,10 @@ The report gives the following measures over the seeds:
 - the share of replays whose first finalist passes
 - the best certified true gain as a share of the best setting truly inside the margin
 - per layer, the chosen multipliers and the largest truly feasible multiplier
-- the held-out pass rate of every accepted point (the confirmation re-run)
-- each pick's true gain as a share of the best true gain inside `margin - band` (the calibration re-run)
-- the best true gain among accepted points truly inside the margin (solved against searched, at an equal
-  `--max-generations`)
-- the bias of the winner's loss estimate in standard errors (round length)
+- the held-out pass rate of every accepted point
+- each pick's true gain as a share of the best true gain inside `margin - band`
+- the best true gain among accepted points truly inside the margin
+- the bias of the winner's loss estimate in standard errors
 - the mean number of recorded candidates and the mean generations per candidate
 - the false-rejection share, i.e., the share of rejected candidates among the recoverable ones (those whose layer
   has a multiplier with a true loss of at most `margin - band` and a true gain of at least `min_gain`), and the

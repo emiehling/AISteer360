@@ -1,4 +1,4 @@
-"""The live search of the optimization experiments: three search arms at one generation budget, then certification.
+"""The live search of the `formality_gsm8k` study: three search arms at one generation budget, then certification.
 
 The study searches three structures (a system prompt, a CAA vector, and both) for formality on a prompt pool while
 GSM8K accuracy stays within a 5-point margin. The arms are:

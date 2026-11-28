@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_VARIANCE_RATIO_RANGE = (2.0 / 3.0, 1.5)
+_VARIANCE_RATIO_RANGE = (2.0 / 3.0, 1.5)  # a ladder-to-design variance ratio outside this range is logged as a warning
 
 
 def check_limit(*, name: str, value: float | None, count: bool) -> None:
@@ -653,8 +653,9 @@ class StudySession:
         Each operating recipe is measured on the current round's fresh blocks, and its tables are rebuilt from every
         round's fresh-block items. A point that is still eligible gets a new version with the new tables and fitness.
         Otherwise, for a candidate with a solved axis, the next positions in the recorded ranking are confirmed on the
-        current round's fresh blocks in turn, and a candidate with no position left gets a rejected version.
-        Re-scoring stops when a generation or time limit is reached.
+        current round's fresh blocks in turn, and a candidate with no position left gets a rejected version. A result
+        whose recipe fails to steer keeps its latest version, and a warning is logged. Re-scoring stops when a
+        generation or time limit is reached.
         """
         self._require_started()
         ranked = sorted(self.archive.points(), key=lambda result: (-result.fitness, result.candidate_id))

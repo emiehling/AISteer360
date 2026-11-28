@@ -1,10 +1,10 @@
 """What a search engine begins from and what it may propose, read from the archive's view.
 
-An engine that keeps a population (OpenEvolve's programs, an agent's initial node) begins from candidates taken from
-the archive (`initial_population`). Whatever an earlier phase of a run found is therefore where a later engine begins,
-and handing one engine's results to another needs no interface of its own. When no new training may run
-(`ArchiveView.fits_open` is false), an engine proposes only the values of a training that have been trained
-(`trained_values`, `is_trained`).
+An engine that begins from known candidates (the programs of OpenEvolve's islands, the first episode of an
+`AgentProposer`) takes them from the archive (`initial_population`). Whatever an earlier phase of a run found is
+therefore where a later engine begins, and handing one engine's results to another needs no interface of its own. When
+no new training may run (`ArchiveView.fits_open` is false), an engine proposes only the values of a training that have
+been trained (`trained_values`, `is_trained`).
 """
 from __future__ import annotations
 
@@ -101,10 +101,9 @@ def trained_values(*, study: Study, view: ArchiveView, structure: str) -> dict[s
     """For each training entry of a structure, the values of its proposer axes under which it has been trained.
 
     A training entry is an entry that trains or merges (`Study.training_entries`), and its axes are the structure's
-    proposer axes with a member in the entry. A combination of their values is listed when an entry of the view, of
-    any structure whose entry of that name is the same (the same method and arguments), was decided after stage 1,
-    where the fits run. The helper reads the view only. A listed combination may still need a training when it was
-    trained under other structural entries before it, and its candidate then comes back with the reason `budget`.
+    proposer axes with a member in the entry. A combination of their values is listed when an entry of the view, of any
+    structure whose entry of that name is the same (the same method and arguments), was decided after stage 1, where the
+    fits run. The helper reads the view only.
 
     Args:
         study: The study.

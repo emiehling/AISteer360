@@ -1,4 +1,4 @@
-"""The truth grid of the optimization experiments: every setting of a CAA grid on every search item of both benchmarks.
+"""The truth grid of the `formality_gsm8k` study: every setting of a CAA grid on every search item of both benchmarks.
 
 The `collect` command measures the unsteered baseline twice (replicates 0 and 1, in different batch orders) and every
 (layer, multiplier) setting of one CAA vector once on every search item of the GSM8K pool split and of the formality
