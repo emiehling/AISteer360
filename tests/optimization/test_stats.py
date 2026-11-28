@@ -7,6 +7,7 @@ import pytest
 from steerability.optimization.measurement.stats import (
     Paired,
     certify_fixed_order,
+    clearly_over,
     confirm_step,
     feasible,
     floor_variance,
@@ -144,6 +145,21 @@ class TestBands:
         assert confirm_step(inside, 1, 0.03, n_held_out=HELD_OUT, alpha=ALPHA, power=POWER) == "accept"
         over = Paired.from_diffs([-1.0] * 40 + [0.0] * 60)
         assert confirm_step(over, 0, 0.03, n_held_out=HELD_OUT, alpha=ALPHA, power=POWER) == "reject"
+
+    def test_a_loss_above_the_margin_is_rejected_at_the_second_look_and_otherwise_only_when_clearly_over(self):
+        margin = 0.05
+        above = Paired.from_diffs([-1.0] * 15 + [0.0] * 241)
+        assert -above.mean > margin and not clearly_over(above, margin, ALPHA)
+        decisions = [
+            confirm_step(above, look, margin, n_held_out=HELD_OUT, alpha=ALPHA, power=POWER) for look in range(3)
+        ]
+        assert decisions == ["continue", "reject", "continue"]
+        over = Paired.from_diffs([-1.0] * 40 + [0.0] * 60)
+        assert clearly_over(over, margin, ALPHA)
+        decisions = [
+            confirm_step(over, look, margin, n_held_out=HELD_OUT, alpha=ALPHA, power=POWER) for look in range(3)
+        ]
+        assert decisions == ["reject", "reject", "reject"]
 
 
 class TestRanking:
