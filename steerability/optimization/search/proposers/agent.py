@@ -110,11 +110,10 @@ def chat_model(*, llm: ChatModel | Mapping[str, Any]) -> ChatModel:
 
     A callable is returned unchanged. It is called as `llm(messages=..., tools=...)` with the messages and the tool
     schemas in the format of the OpenAI chat completions API, and it returns the assistant message as a mapping
-    (`"content"` and `"tool_calls"`). A mapping
-    configures an OpenAI-compatible endpoint with the keys `api_base`, `api_key` (or the `OPENAI_API_KEY` environment
-    variable), the model's `name` (or the first entry of `models`, as in OpenEvolve's configuration), and optionally
-    `temperature`, `max_tokens`, and `timeout`. A mapping requires the `openai` package, which the `optimize` extra
-    installs.
+    (`"content"` and `"tool_calls"`). A mapping configures an OpenAI-compatible endpoint with the keys `api_base`,
+    `api_key` (or the `OPENAI_API_KEY` environment variable), the model's `name` (or the first entry of `models`, as in
+    OpenEvolve's configuration), and optionally `temperature`, `max_tokens`, and `timeout` (in seconds; the client's
+    default applies without one). A mapping requires the `openai` package, which the `optimize` extra installs.
 
     Args:
         llm: The callable or the endpoint configuration.
@@ -137,11 +136,11 @@ def chat_model(*, llm: ChatModel | Mapping[str, Any]) -> ChatModel:
     options = {key: llm[key] for key in ("temperature", "max_tokens") if llm.get(key) is not None}
     from openai import OpenAI
 
-    client = OpenAI(
-        base_url=llm["api_base"],
-        api_key=llm.get("api_key") or os.environ.get("OPENAI_API_KEY") or "EMPTY",
-        timeout=llm.get("timeout"),
-    )
+    api_key = llm.get("api_key") or os.environ.get("OPENAI_API_KEY") or "EMPTY"
+    client_options: dict[str, Any] = {"base_url": llm["api_base"], "api_key": api_key}
+    if llm.get("timeout") is not None:
+        client_options["timeout"] = llm["timeout"]
+    client = OpenAI(**client_options)
 
     def call(*, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Mapping[str, Any]:
         completion = client.chat.completions.create(model=name, messages=messages, tools=tools, **options)
@@ -153,8 +152,10 @@ def chat_model(*, llm: ChatModel | Mapping[str, Any]) -> ChatModel:
 class AgentProposer(BaseProposer):
     """A proposer whose candidates come from a language model that reads the archive through tools.
 
-    Each `ask(view, n)` is one episode, i.e., a conversation with the model that ends when it proposes at least one
-    new valid candidate (at most `n`) or when it reaches `max_steps` replies. The model has five tools:
+    Each `ask(view, n)` runs episodes, i.e., conversations with the model, until one proposes at least one new valid
+    candidate (at most `n`), and it runs at most `episodes_per_ask` of them. An episode ends at its proposal or when it
+    reaches `max_steps` replies. Every tool call of a reply is answered, and a `propose` after the one that was taken
+    in the same reply is refused. The model has five tools:
 
     - **describe**: the structures in scope, or one structure's controls and settings (`search/description.py`),
       with the trained values of its trainings when no new training may run (`trained_values`).
@@ -169,8 +170,9 @@ class AgentProposer(BaseProposer):
     candidates of each structure in the view, and, when the notes file does not exist yet, the initial population
     (`initial_population`) as starting points. A run therefore resumes from the run directory and the store. Each
     episode's messages are written to `<run_dir>/episodes/<number>.json` and are not read back. Nothing the model
-    writes is executed, since its tool calls are data. An episode that ends without a proposal returns no candidate,
-    which ends the proposer's run.
+    writes is executed, since its tool calls are data. An `ask` whose episodes all end without a proposal returns no
+    candidate, which ends the proposer's run. An error of the model call (e.g., a connection that fails) is raised
+    out of `ask`, and `run_study` then closes the session. A later run on the same run directory and store resumes.
 
     Args:
         study: The study.
@@ -179,9 +181,11 @@ class AgentProposer(BaseProposer):
         goal: What the behavior score measures (see `describe_task`). It must not contain benchmark item text.
         structures: The structures to propose, or None for every structure of the study.
         max_steps: The largest number of model replies per episode.
+        episodes_per_ask: The largest number of episodes per `ask`.
 
     Raises:
-        ValueError: If `goal` is empty, `max_steps` is not a positive integer, or `structures` is invalid.
+        ValueError: If `goal` is empty, `max_steps` or `episodes_per_ask` is not a positive integer, or `structures`
+            is invalid.
         TypeError: If `llm` is neither a callable nor a mapping.
     """
 
@@ -196,14 +200,17 @@ class AgentProposer(BaseProposer):
         goal: str,
         structures: Sequence[str] | None = None,
         max_steps: int = 16,
+        episodes_per_ask: int = 2,
     ) -> None:
         super().__init__(study=study, structures=structures)
         describe_task(goal=goal)
-        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
-            raise ValueError(f"max_steps must be a positive integer; got {max_steps!r}.")
+        for label, value in (("max_steps", max_steps), ("episodes_per_ask", episodes_per_ask)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{label} must be a positive integer; got {value!r}.")
         self.run_dir = Path(run_dir)
         self.goal = goal
         self.max_steps = max_steps
+        self.episodes_per_ask = episodes_per_ask
         self._model = chat_model(llm=llm)
 
     @property
@@ -212,8 +219,16 @@ class AgentProposer(BaseProposer):
         return self.run_dir / NOTES_FILE
 
     def ask(self, view: ArchiveView, n: int) -> list[Candidate]:
-        """Run one episode and return the candidates the model proposed, or none when it proposed none."""
+        """Run episodes until one proposes, at most `episodes_per_ask`, and return its candidates (none if none did)."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        for _ in range(self.episodes_per_ask):
+            proposed = self._episode(view=view, n=n)
+            if proposed:
+                return proposed
+        return []
+
+    def _episode(self, *, view: ArchiveView, n: int) -> list[Candidate]:
+        """One episode, which ends at a taken proposal or after `max_steps` replies; its messages are written."""
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_message(n=n)},
             {"role": "user", "content": self._opening(view=view, n=n)},
@@ -231,10 +246,12 @@ class AgentProposer(BaseProposer):
                 messages.append({"role": "user", "content": reminder})
                 continue
             for call in calls:
-                text, proposed = self._tool(call=call, view=view, n=n)
+                if proposed and (call.get("function") or {}).get("name") == "propose":
+                    text = "A proposal of this episode was taken already, and this one is not."
+                else:
+                    text, taken = self._tool(call=call, view=view, n=n)
+                    proposed = proposed or taken
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": text})
-                if proposed:
-                    break
             if proposed:
                 break
         else:

@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from steerability.algorithms.core.identity import content_id, json_id
 from steerability.algorithms.core.protocol import Protocol
-from steerability.algorithms.core.recipe import Axis, Recipe, RecipeError, Template
+from steerability.algorithms.core.recipe import Axis, Choice, Recipe, RecipeError, Template
 from steerability.optimization.measurement.pools import PoolSplit, check_pools
 
 if TYPE_CHECKING:
@@ -452,7 +452,9 @@ class Study:
         6. The objective and the constraints have distinct benchmark names.
         7. `make_plan` succeeds for the default candidate of every structure, and every enabled structural control of
            its first recipe that declares a fit (a training or a merge) reports an `artifact_capability()`, i.e., it
-           leaves a product to store.
+           leaves a product to store. No argument of a training entry (`training_entries`) holds a `DataRef` that
+           does not pin its data, i.e., a file without `sha256` or a Hub dataset without `revision` (also as a value
+           of a `Choice`), since the product of a training is identified by the reference and not by the data.
         8. The protocol's backend can run every structure (`check_space`).
 
         A warning is logged for a template with a solved axis that contains a control whose fit has no identity,
@@ -533,6 +535,18 @@ class Study:
                         "or leave the adapter unmerged."
                     )
             training = self.training_entries(structure=structure)
+            template = self.space[structure]
+            for item, name in zip(template.entries, template.names):
+                if name not in training:
+                    continue
+                for argument, value in item.args.items():
+                    missing = sorted(set(_unpinned_fields(value=value)))
+                    if missing:
+                        raise ValueError(
+                            f"Structure {structure!r}: the training entry {name!r} takes a DataRef without "
+                            f"{' and '.join(missing)} in its argument {argument!r}; set {' and '.join(missing)}, since "
+                            "the product of a training is identified by the reference and not by the data.",
+                        )
             for key, axis in self.proposer_axes(structure=structure).items():
                 if axis.continuous and any(path.partition(".")[0] in training for path in axis.members):
                     logger.warning(
@@ -573,6 +587,28 @@ def load_definition(store: Store, study_id: str) -> dict | None:
     ensure_tables(store)
     row = store.execute("SELECT definition FROM studies WHERE study_id = ?", (study_id,)).fetchone()
     return None if row is None else json.loads(row[0])
+
+
+def _unpinned_fields(*, value: Any) -> list[str]:
+    """The fields that each `DataRef` in a value leaves unset to pin its data (`sha256` of a file, `revision` of a Hub
+    dataset), searching mappings, lists, tuples, and the values of a `Choice`."""
+    from steerability.spipe.codec import DataRef
+
+    if isinstance(value, DataRef):
+        if value.kind == "path" and not value.sha256:
+            return ["sha256"]
+        if value.kind == "hf" and not value.revision:
+            return ["revision"]
+        return []
+    if isinstance(value, Choice):
+        items = value.values
+    elif isinstance(value, Mapping):
+        items = value.values()
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return []
+    return [field for item in items for field in _unpinned_fields(value=item)]
 
 
 def _toolkit_target(target: str) -> bool:

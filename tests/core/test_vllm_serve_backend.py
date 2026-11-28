@@ -878,7 +878,7 @@ def _offline_backend(engine, tmp_path, spec=None):
 
     from steerability.algorithms.core.execution import ModelFacts
     from steerability.backends.vllm import VLLMBackend
-    from steerability.backends.vllm.backend import _ArtifactUploader
+    from steerability.backends.vllm.backend import _ArtifactUploader, _IssuedIdentities
     from steerability.backends.vllm.engine_thread import EngineThread
 
     backend = VLLMBackend.__new__(VLLMBackend)
@@ -893,6 +893,7 @@ def _offline_backend(engine, tmp_path, spec=None):
     backend._engine_thread.start()
     backend._request_counter = itertools.count()
     backend._lora_requests = {}
+    backend._identities = _IssuedIdentities()
     backend.tokenizer = wordlevel_tokenizer()
     backend._layout = ModelFacts(
         num_layers=2, hidden_size=4, num_attention_heads=2, head_dim=2, dtype="float32", model_fingerprint=None,
@@ -1107,6 +1108,36 @@ class TestAdaptersPerSession:
         assert left_out(["q_proj", "up_proj", "lm_head"], targets=["q_proj"]) == ["lm_head", "up_proj"]
         with pytest.raises(ValueError, match="Only an offline vLLM engine"):
             BackendSpec(kind="vllm-serve", model="m").lora_modules_left_out(modules=["q_proj"])
+
+    def test_two_adapters_that_resolve_to_one_id_or_one_name_are_refused(self, tmp_path, fake_server, monkeypatch):
+        pytest.importorskip("vllm")
+        import steerability.backends.vllm.backend as backend_module
+
+        first, second = _adapter(tmp_path / "first", rank=8), _adapter(tmp_path / "second", rank=8)
+        identities = {}
+        monkeypatch.setattr(backend_module, "adapter_identity", lambda *, adapter: identities[adapter.path])
+        monkeypatch.setattr(VLLMServeBackend, "_load_lora_adapter", lambda self, lora: lora.path)
+        spec = BackendSpec(kind="vllm", model="m", options={"engine_kwargs": {"enable_lora": True}})
+        identities.update({first.path: ("steered-a", 7), second.path: ("steered-b", 7)})
+        offline = _offline_backend(_FakeGenerateEngine(), tmp_path, spec=spec)
+        try:
+            offline.lora_request(adapter=first)
+            with pytest.raises(ValueError, match=r"resolve to the same id 7 \(adapter_identity\)"):
+                offline.lora_request(adapter=second)
+            assert offline.lora_request(adapter=first).lora_int_id == 7
+        finally:
+            offline._engine_thread.close()
+        identities.update({first.path: ("steered-a", 7), second.path: ("steered-a", 8)})
+        offline = _offline_backend(_FakeGenerateEngine(), tmp_path, spec=spec)
+        serve = VLLMServeBackend(spec=_serve_spec())
+        try:
+            for backend in (offline, serve):
+                claim = backend.lora_request if backend is offline else backend.model_for
+                claim(adapter=first)
+                with pytest.raises(ValueError, match="resolve to the same name 'steered-a'"):
+                    claim(adapter=second)
+        finally:
+            offline._engine_thread.close()
 
     def test_an_offline_engine_in_float32_refuses_an_adapter_before_any_request(self, tmp_path):
         pytest.importorskip("vllm")

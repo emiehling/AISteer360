@@ -72,6 +72,27 @@ class TestValidate:
         assert session.evaluate(candidate=Candidate(structure="lora+prompt", values=values)).status == "accepted"
         assert session.evaluate(candidate=Candidate(structure="lora", values={"lora.path": "adapter-a"})).accepted
 
+    def test_a_training_on_a_data_reference_without_its_pin_is_refused(self, store, tmp_path):
+        import hashlib
+
+        from steerability.spipe import DataRef
+
+        path = tmp_path / "train.jsonl"
+        path.write_text('{"text": "a formal reply"}\n')
+        unpinned = DataRef(kind="path", path=str(path))
+        pinned = DataRef(kind="path", path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+        def sft(dataset):
+            return {"lora": Template(entries=(entry(SFT, name="sft", train_dataset=dataset, use_peft=True),))}
+
+        refused = "the training entry 'sft' takes a DataRef without sha256 in its argument 'train_dataset'; set sha256"
+        with pytest.raises(ValueError, match=refused):
+            _with_space(store, sft(unpinned)).validate(store=store)
+        _with_space(store, sft(pinned)).validate(store=store)
+        hub = DataRef(kind="hf", repo_id="org/formal", split="train")
+        with pytest.raises(ValueError, match="without revision in its argument 'train_dataset'"):
+            _with_space(store, sft(Choice(values=(pinned, hub)))).validate(store=store)
+
     def test_a_training_argument_left_as_the_solved_axis_points_to_searched(self, store):
         rate = Interval(low=1e-5, high=1e-4)
         sft = Template(entries=(entry(SFT, train_dataset=DATASET, use_peft=True, learning_rate=rate),))

@@ -14,6 +14,10 @@ What the child receives is written to one JSON request file:
 - the modules of the entries' control classes, which the child imports before it reads the recipe (a control defined
   outside the toolkit registers itself when its module is imported).
 
+On POSIX the child runs in a session of its own, and stopping it stops every process of its group, i.e., also the
+processes that the training started. The child then gets no interrupt from the parent's terminal, and the parent
+stops it whenever it leaves the wait.
+
 Credentials are not part of a protocol's identity, and the child reads them from the environment it inherits. A dataset
 held in memory cannot be passed, since the codec records it by fingerprint only, and neither can a callable that the
 child cannot import, e.g., one defined in a notebook (`transport_problems`). A dataset given as a `DataRef` to a file or
@@ -29,6 +33,7 @@ import importlib.util
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -160,7 +165,7 @@ def fit_in_child(
         request_path.write_text(json.dumps(request), encoding="utf-8")
         command = [sys.executable, "-m", "steerability.algorithms.core.product_fit", str(request_path)]
         logger.info("Fitting the structural product %s in a child process, for at most %g seconds.", fit_key, seconds)
-        process = subprocess.Popen(command, env=dict(os.environ))
+        process = _start(command=command)
         try:
             process.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
@@ -183,13 +188,39 @@ def _control_module(*, method: str) -> str:
     return resolve_method_key(key=method).control_cls.__module__
 
 
+def _start(*, command: Sequence[str]) -> subprocess.Popen:
+    """Start the child with the parent's environment, on POSIX in a session (and process group) of its own."""
+    return subprocess.Popen(list(command), env=dict(os.environ), start_new_session=os.name == "posix")
+
+
 def _stop(*, process: subprocess.Popen) -> None:
-    process.terminate()
+    """Terminate the child, and kill it after `TERMINATE_SECONDS`.
+
+    On POSIX both signals go to the child's process group, and the kill also reaches a process of the group that
+    outlives the child.
+    """
+    if os.name != "posix":
+        process.terminate()
+        try:
+            process.wait(timeout=TERMINATE_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        return
+    _signal_group(group=process.pid, kind=signal.SIGTERM)
     try:
         process.wait(timeout=TERMINATE_SECONDS)
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        pass
+    _signal_group(group=process.pid, kind=signal.SIGKILL)
+    process.wait()
+
+
+def _signal_group(*, group: int, kind: signal.Signals) -> None:
+    try:
+        os.killpg(group, kind)
+    except ProcessLookupError:
+        pass
 
 
 def main(argv: Sequence[str] | None = None) -> int:

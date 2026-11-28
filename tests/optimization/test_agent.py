@@ -170,7 +170,7 @@ def test_an_episode_without_a_proposal_ends_at_its_step_limit_and_returns_no_can
     store = Store.open(root=tmp_path / "store")
     study = _study(store)
     model = Scripted(replies=[{"content": "I am thinking."}] * 3)
-    agent = _agent(study, tmp_path, model, max_steps=3)
+    agent = _agent(study, tmp_path, model, max_steps=3, episodes_per_ask=1)
     with caplog.at_level("WARNING", logger="steerability.optimization.search.proposers.agent"):
         assert agent.ask(view=ArchiveView(entries=()), n=4) == []
     assert "ended after 3 replies without a proposal" in caplog.text
@@ -178,6 +178,40 @@ def test_an_episode_without_a_proposal_ends_at_its_step_limit_and_returns_no_can
         "role": "user",
         "content": "Call a tool; `propose` with up to 4 candidates ends the episode.",
     }
+
+
+def test_an_ask_runs_another_episode_when_one_ends_without_a_proposal(tmp_path):
+    store = Store.open(root=tmp_path / "store")
+    study = _study(store)
+    silent = {"content": "I am thinking."}
+    model = Scripted(replies=[silent, reply(proposal("be formal"))])
+    proposed = _agent(study, tmp_path, model, max_steps=1).ask(view=ArchiveView(entries=()), n=4)
+    assert [candidate.values["prompt.text"] for candidate in proposed] == ["be formal"]
+    assert len(list((tmp_path / "run" / "episodes").glob("*.json"))) == 2
+    model = Scripted(replies=[silent, silent])
+    assert _agent(study, tmp_path, model, max_steps=1).ask(view=ArchiveView(entries=()), n=4) == []
+    assert len(model.requests) == 2 and len(list((tmp_path / "run" / "episodes").glob("*.json"))) == 4
+
+
+def test_every_tool_call_of_a_reply_is_answered_and_a_second_proposal_is_refused(tmp_path):
+    store = Store.open(root=tmp_path / "store")
+    study = _study(store)
+    model = Scripted(
+        replies=[
+            reply(proposal("be formal"), tool_call(name="note", text=NOTE), proposal("be kind")),
+        ],
+    )
+    agent = _agent(study, tmp_path, model)
+    proposed = agent.ask(view=ArchiveView(entries=()), n=4)
+    assert [candidate.values["prompt.text"] for candidate in proposed] == ["be formal"]
+    assert (tmp_path / "run" / "notes.md").read_text() == f"{NOTE}\n\n"
+    (episode,) = (tmp_path / "run" / "episodes").glob("*.json")
+    answers = [message["content"] for message in json.loads(episode.read_text()) if message["role"] == "tool"]
+    assert answers == [
+        "1 candidate(s) will be evaluated.",
+        "Noted.",
+        "A proposal of this episode was taken already, and this one is not.",
+    ]
 
 
 def test_with_fits_closed_an_untrained_proposal_is_refused_and_describe_gives_the_trained_values(tmp_path):
@@ -231,12 +265,15 @@ def test_an_endpoint_configuration_calls_the_chat_completions_api(monkeypatch):
             return type("Completion", (), {"choices": [type("Choice", (), {"message": Message()})()]})()
 
     monkeypatch.setattr(openai, "OpenAI", Client)
-    monkeypatch.setenv("OPENAI_API_KEY", "from-the-environment")
+    environment = "from-the-environment"
+    monkeypatch.setenv("OPENAI_API_KEY", environment)
     model = chat_model(llm={"api_base": "http://localhost:8000/v1", "models": [{"name": "m"}], "temperature": 0.2})
     assert model(messages=[{"role": "user", "content": "hi"}], tools=[]) == {"role": "assistant", "content": "hello"}
     client, request = created
-    assert client == {"base_url": "http://localhost:8000/v1", "api_key": "from-the-environment", "timeout": None}
+    assert client == {"base_url": "http://localhost:8000/v1", "api_key": environment}
     assert request == {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [], "temperature": 0.2}
+    chat_model(llm={"api_base": "http://localhost:8000/v1", "name": "m", "api_key": "k", "timeout": 30})
+    assert created[2] == {"base_url": "http://localhost:8000/v1", "api_key": "k", "timeout": 30}
     with pytest.raises(ValueError, match="api_base and a model name"):
         chat_model(llm={"models": [{"name": "m"}]})
     with pytest.raises(TypeError, match="llm must be a callable or a mapping"):

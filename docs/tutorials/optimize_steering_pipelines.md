@@ -498,12 +498,14 @@ its path. The study therefore assumes that an adapter or checkpoint directory gi
 its store is in use. A certificate records the content of the weights at certification, and the bundle of a loader
 refers to its path.
 
-The `max_fit_seconds` argument of `run_study` limits the time of each training. A training whose entry a new
-interpreter can rebuild then runs in a child process, which is stopped at the limit. The candidate of a stopped training
-is recorded as `fit_failed`, and a later candidate that needs the same training fails at once. An entry can be rebuilt
-when its arguments contain no dataset held in memory and no callable defined in a notebook. We therefore give a
-training dataset as a `DataRef` to a file or a Hub dataset (`from steerability.spipe import DataRef`). Any other
-training runs in the session's process without a time limit, and a warning is logged.
+The `max_fit_seconds` argument of `run_study` limits the time of each training. A training whose entry a new interpreter
+can rebuild then runs in a child process, which is stopped at the limit. The candidate of a stopped training is recorded
+as `fit_failed`, and a later candidate that needs the same training fails at once. An entry can be rebuilt when its
+arguments contain no dataset held in memory and no callable defined in a notebook. Any other training runs in the
+session's process without a time limit, and a warning is logged. We therefore give a training dataset as a `DataRef`
+that pins its data (`from steerability.spipe import DataRef`), i.e., a file with its `sha256` or a Hub dataset at a
+`revision`. `Study.validate` refuses a training on a `DataRef` without its pin, since the product of a training is
+identified by the reference and not by the data.
 
 Note that a training runs inside an evaluation stage, and the deadline of an `OpenEvolveEngine` stage does not interrupt
 it. For an `OpenEvolveEngine` phase over a structure that trains, `stage_timeout_seconds` must therefore cover one

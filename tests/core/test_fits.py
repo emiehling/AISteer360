@@ -1,7 +1,9 @@
 """Tests for fit keys, the fit cache, and the factory's use of it (`algorithms/core/fits.py`)."""
 import json
 import shutil
+import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -27,7 +29,7 @@ from steerability.algorithms.core.fits import (
     stores_a_fit,
     weights_context,
 )
-from steerability.algorithms.core.product_fit import transport_problems
+from steerability.algorithms.core.product_fit import _start, _stop, transport_problems
 from steerability.algorithms.core.protocol import Protocol
 from steerability.algorithms.core.recipe import Recipe, RecipeError, entry
 from steerability.algorithms.core.registry import REGISTRY, register_method
@@ -741,7 +743,40 @@ def _text_file(path: Path) -> DataRef:
     return DataRef(kind="path", path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+def _exited(*, pid: int, seconds: float = 10.0) -> bool:
+    """Whether a process has exited within `seconds`, reading `/proc` (a zombie counts as exited)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return True
+        if state in ("Z", "X"):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 class TestProductsInAChildProcess:
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc and process groups")
+    def test_stopping_the_child_also_stops_the_processes_it_started(self, tmp_path):
+        record = tmp_path / "grandchild.pid"
+        program = (
+            "import subprocess, sys, time\n"
+            "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+            f"open({str(record)!r}, 'w').write(str(grandchild.pid))\n"
+            "time.sleep(600)\n"
+        )
+        child = _start(command=[sys.executable, "-c", program])
+        deadline = time.monotonic() + 60
+        while not (record.exists() and record.read_text()):
+            assert time.monotonic() < deadline and child.poll() is None
+            time.sleep(0.1)
+        grandchild = int(record.read_text())
+        _stop(process=child)
+        assert child.returncode is not None
+        assert _exited(pid=grandchild)
+
     def test_a_recipe_is_transportable_unless_it_holds_a_dataset_or_a_callable_a_new_interpreter_lacks(self, tmp_path):
         from datasets import Dataset
 

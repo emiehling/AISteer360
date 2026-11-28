@@ -159,9 +159,10 @@ async def _construct_engine(model_ref: str, engine_kwargs: dict):
 def adapter_identity(*, adapter: LoRAArtifact) -> tuple[str, int]:
     """The name and the integer id under which a vLLM engine or server serves a LoRA adapter.
 
-    Both derive from the adapter's path and the model fingerprint of its provenance. A retrained adapter at the same
-    path is therefore served as a new adapter, and two adapters on one engine never share an id (vLLM keys its loaded
-    adapters and its cached prefixes by the id).
+    Both derive from the adapter's path and the model fingerprint of its provenance, and a retrained adapter at the
+    same path is therefore served as a new adapter. vLLM keys its loaded adapters and its cached prefixes by the id. A
+    backend therefore refuses a second adapter that resolves to a name or an id it has given out, with a
+    `ValueError` from `VLLMBackend.lora_request` (name and id) or `VLLMServeBackend.model_for` (name).
 
     Args:
         adapter: The adapter.
@@ -172,6 +173,33 @@ def adapter_identity(*, adapter: LoRAArtifact) -> tuple[str, int]:
     identity = f"{adapter.path}:{adapter.provenance.model_fingerprint or ''}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return f"steered-{digest[:8]}", int(digest[:7], 16) + 1
+
+
+class _IssuedIdentities:
+    """The adapter that each name and id a backend has given out stands for (its path and model fingerprint)."""
+
+    def __init__(self) -> None:
+        self._by_name: dict[str, tuple[str, str]] = {}
+        self._by_id: dict[int, tuple[str, str]] = {}
+
+    def claim(self, *, adapter: LoRAArtifact, name: str, lora_id: int | None = None) -> None:
+        """Record that `name` (and `lora_id`) stand for `adapter`.
+
+        Raises:
+            ValueError: If another adapter holds the name or the id.
+        """
+        key = (str(adapter.path), adapter.provenance.model_fingerprint or "")
+        for label, issued, value in (("name", self._by_name, name), ("id", self._by_id, lora_id)):
+            holder = None if value is None else issued.get(value)
+            if holder is not None and holder != key:
+                raise ValueError(
+                    f"The LoRA adapters at {holder[0]!r} and {key[0]!r} resolve to the same {label} {value!r} "
+                    "(adapter_identity), and one would be served in place of the other; move one of them to "
+                    "another path.",
+                )
+        self._by_name[name] = key
+        if lora_id is not None:
+            self._by_id[lora_id] = key
 
 
 def adapter_rank(*, path: str) -> int | None:
@@ -322,6 +350,7 @@ class VLLMBackend(_DiscoveryNegotiation, Backend):
         self._engine = None
         self._engine_thread: EngineThread | None = None
         self._lora_requests: dict[str, Any] = {}
+        self._identities = _IssuedIdentities()
         require("vllm")
 
         checkpoint, _ = split_artifacts(artifacts=artifacts)
@@ -429,11 +458,12 @@ class VLLMBackend(_DiscoveryNegotiation, Backend):
                 bfloat16 (vLLM applies adapters in these only), the adapter's rank (from its `adapter_config.json`) is
                 above the engine's `max_lora_rank`, or the adapter changes a module that the engine's
                 `lora_target_modules` leave out (vLLM would apply the adapter in part). The message gives the option
-                to set.
+                to set. Also raised when another adapter resolves to the same name or id (`adapter_identity`).
         """
         if adapter is None:
             return None
         name, lora_id = adapter_identity(adapter=adapter)
+        self._identities.claim(adapter=adapter, name=name, lora_id=lora_id)
         if name in self._lora_requests:
             return self._lora_requests[name]
         dtype = self._require_engine().model_config.dtype
@@ -523,6 +553,7 @@ class VLLMBackend(_DiscoveryNegotiation, Backend):
         engine, self._engine = self._engine, None
         engine_thread = self._engine_thread
         self._lora_requests = {}
+        self._identities = _IssuedIdentities()
 
         if engine_thread is not None:
             engine_thread.cancel_pending()
@@ -620,6 +651,7 @@ class VLLMServeBackend(_DiscoveryNegotiation, Backend):
                 f"model {expected_model!r}.",
             )
         self._adapters: set[str] = set()
+        self._identities = _IssuedIdentities()
         self._adapter_lock = threading.Lock()
 
         tokenizer_source = (
@@ -745,12 +777,14 @@ class VLLMServeBackend(_DiscoveryNegotiation, Backend):
             The model name.
 
         Raises:
-            ValueError: If the server does not serve the adapter's base model or refuses the adapter.
+            ValueError: If the server does not serve the adapter's base model or refuses the adapter, or another
+                adapter resolves to the same name (`adapter_identity`).
         """
         if adapter is None:
             return self._served_model
         name, _ = adapter_identity(adapter=adapter)
         with self._adapter_lock:
+            self._identities.claim(adapter=adapter, name=name)
             if name not in self._adapters:
                 self._load_lora_adapter(lora=adapter)
                 self._adapters.add(name)
