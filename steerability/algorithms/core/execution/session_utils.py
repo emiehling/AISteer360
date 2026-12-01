@@ -191,16 +191,21 @@ class ScopedSession:
     `ModelAccess.ROLLOUTS` and above; `capture` delegates at `ModelAccess.CAPTURE` and above.
     Calls below the declared rung raise, so undeclared steer-time model contact fails
     immediately and attributably on every backend. The wrapper exposes no `model` attribute at
-    any rung; the live module travels only through the `model=` argument of `steer()`.
+    any rung; the live module travels only through the `model=` argument of `steer()`. The
+    wrapper counts the completions that `generate` is asked for, `len(items)` times the
+    params' `n` (one per item when `n` is None), before it delegates, so a call that fails
+    after it is asked for is counted. Scoring and capture are not counted.
 
     Attributes:
         inner: The wrapped venue session.
+        completions: The completions `generate` was asked for through this wrapper.
     """
 
     def __init__(self, inner, control_name: str, access: ModelAccess) -> None:
         self.inner = inner
         self._control_name = control_name
         self._access = access
+        self.completions = 0
 
     @property
     def layout(self):
@@ -238,8 +243,12 @@ class ScopedSession:
             )
 
     def generate(self, items, params, *, cancel_token=None):
-        """Generate through the venue session; requires `ModelAccess.ROLLOUTS` or higher."""
+        """Generate through the venue session; requires `ModelAccess.ROLLOUTS` or higher.
+
+        The completions asked for are added to `completions` before the call is delegated.
+        """
         self._require_rollouts()
+        self.completions += len(items) * (getattr(params, "n", None) or 1)
         return self.inner.generate(items, params, cancel_token=cancel_token)
 
     def score(self, items, params, *, cancel_token=None):

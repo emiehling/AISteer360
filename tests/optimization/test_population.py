@@ -3,14 +3,15 @@ import pytest
 
 pytest.importorskip("inspect_ai")
 
-from steerability.algorithms.core.recipe import Choice, Interval, entry
+from steerability.algorithms.core.recipe import Choice, Interval, Template, Text, entry
 from steerability.algorithms.core.store import Store
 from steerability.algorithms.input_control.system_prompt.control import SystemPrompt
 from steerability.algorithms.state_control.caa.control import CAA
 from steerability.optimization import Candidate, optional, structures
 from steerability.optimization.evaluation.archive import ArchiveEntry, ArchiveView
-from steerability.optimization.search.population import initial_population
-from tests.optimization.helpers import PAIRS, RAW, Truth, build_study
+from steerability.optimization.findings import Statement
+from steerability.optimization.search.population import candidate_count, initial_population, open_structures
+from tests.optimization.helpers import PAIRS, RAW, FixedFinding, Truth, build_study
 
 PROMPT = entry(SystemPrompt, name="prompt", text=Choice(values=("be brief", "be formal", "be kind")))
 CAA_ENTRY = entry(
@@ -132,3 +133,73 @@ def test_duplicates_are_taken_once_and_per_structure_caps_a_structure(study):
     assert _texts(alone["prompt"]) == ["be kind"]
     with pytest.raises(ValueError, match="per_structure"):
         initial_population(study=study, view=view, per_structure=0)
+
+
+def test_a_discrete_structure_is_open_until_every_combination_is_recorded(study):
+    assert candidate_count(study=study, structure="prompt") == 3
+    assert candidate_count(study=study, structure="prompt+caa") == 9
+    two = _view(
+        _entry(study, "prompt", {"prompt.text": "be brief"}),
+        _entry(study, "prompt", {"prompt.text": "be formal"}, status="rejected"),
+    )
+    assert "prompt" in open_structures(study=study, view=two)
+    every = _view(*two.entries, _entry(study, "prompt", {"prompt.text": "be kind"}, status="rejected"))
+    assert open_structures(study=study, view=every) == ("caa", "prompt+caa")
+
+
+def test_a_structure_with_a_text_or_a_continuous_axis_stays_open(tmp_path):
+    space = {
+        "text": Template((entry(SystemPrompt, name="prompt", text=Text(max_chars=40)),)),
+        "caa": Template((CAA_ENTRY,)),
+    }
+    study = build_study(
+        store=Store.open(root=tmp_path / "store"),
+        truth=lambda recipe, item_id: Truth(),
+        space=space,
+        searched={"caa.multiplier"},
+    )
+    assert candidate_count(study=study, structure="text") is None
+    assert candidate_count(study=study, structure="caa") is None
+    recorded = _view(
+        _entry(study, "text", {"prompt.text": ""}),
+        *(_entry(study, "caa", {"caa.layer_id": layer, "caa.multiplier": 1.5}) for layer in (1, 2, 3)),
+    )
+    assert open_structures(study=study, view=recorded) == ("text", "caa")
+
+
+def test_a_structure_without_proposer_axes_closes_after_its_one_candidate(tmp_path):
+    space = {
+        "fixed": Template((entry(SystemPrompt, name="prompt", text="be brief"),)),
+        "prompt": Template((PROMPT,)),
+    }
+    study = build_study(store=Store.open(root=tmp_path / "store"), truth=lambda recipe, item_id: Truth(), space=space)
+    assert candidate_count(study=study, structure="fixed") == 1
+    assert open_structures(study=study, view=_view()) == ("fixed", "prompt")
+    assert open_structures(study=study, view=_view(_entry(study, "fixed", {}, status="rejected"))) == ("prompt",)
+
+
+def test_open_structures_keeps_the_order_of_the_space_and_respects_structures(study):
+    assert open_structures(study=study, view=_view()) == ("prompt", "caa", "prompt+caa")
+    assert open_structures(study=study, view=_view(), structures=["prompt+caa", "prompt"]) == ("prompt", "prompt+caa")
+    with pytest.raises(ValueError, match="not in the study's space"):
+        open_structures(study=study, view=_view(), structures=["missing"])
+
+
+def test_a_structure_without_results_starts_at_the_advised_value(study):
+    finding = FixedFinding(Statement(argument="layer_id", value=2.745, low=1.37, high=5.49, log=True))
+    advised = ArchiveView(entries=(), findings=(finding,))
+    assert initial_population(study=study, view=advised, structures=["caa"])["caa"] == [
+        Candidate(structure="caa", values={"caa.layer_id": 3}),
+    ]
+    assert initial_population(study=study, view=_view(), structures=["caa"])["caa"] == [
+        study.default_candidate(structure="caa"),
+    ]
+    first = _entry(study, "caa", {"caa.layer_id": 1}, fitness=0.2)
+    with_result = ArchiveView(entries=(first,), findings=(finding,))
+    assert initial_population(study=study, view=with_result, structures=["caa"])["caa"] == [
+        Candidate(structure="caa", values={"caa.layer_id": 1}),
+    ]
+    given = Candidate(structure="caa", values={"caa.layer_id": 1})
+    assert initial_population(study=study, view=advised, initial_candidates=[given], structures=["caa"])["caa"] == [
+        given,
+    ]

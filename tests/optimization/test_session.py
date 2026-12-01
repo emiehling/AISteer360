@@ -313,3 +313,88 @@ def test_a_study_without_constraints_has_finalists(store, tmp_path):
     assert [finalist.result.candidate_id for finalist in finalists] == [result.candidate_id]
     certification = certify(session, bundle_dir=tmp_path / "bundles")
     assert len(certification.certified) == 1
+
+
+ROLLOUT_TEXTS = ("a", "b", "c", "d")
+
+
+def _rollout_session(store, *, fits, **limits):
+    """A session on prompts whose recipes have the fits by rollouts `fits[text] = (key, declared, spent)`."""
+    study = build_study(store, _quadratic, space={"prompt": prompt_template(ROLLOUT_TEXTS)})
+    factory = StubFactory(study.protocol)
+
+    def rollout_fit(recipe):
+        return fits.get(argument(recipe, "input_control/system_prompt", "text"))
+
+    factory.rollout_fit = rollout_fit
+    session = StudySession(study, store=store, factory=factory, **limits)
+    session.start()
+    return session
+
+
+def _text(text):
+    return Candidate("prompt", {"prompt.text": text})
+
+
+def test_fit_rollouts_count_toward_max_generations(store):
+    session = _rollout_session(store, fits={"a": ("fit-a", 500, 480)}, max_generations=100_000)
+    result = session.evaluate(_text("a"))
+    assert result.status == "accepted" and session.generations >= 480 + result.generations
+    assert session.generations - result.generations == 480
+
+
+def test_a_fit_that_declares_more_than_is_left_gets_budget_and_is_not_recorded(store):
+    fits = {"a": ("fit-a", 2400, 2400)}
+    session = _rollout_session(store, fits=fits, max_generations=1000)
+    result = session.evaluate(_text("a"))
+    assert result.reason == "budget" and not session.exhausted()
+    assert session.archive.latest(candidate_id=session.study.candidate_id(_text("a"))) is None
+    with session.allowance(generations=1000):
+        assert session.evaluate(_text("a")).reason == "budget"
+
+
+def test_a_fit_beyond_an_allowance_gets_budget(store):
+    session = _rollout_session(store, fits={"a": ("fit-a", 2400, 2400)})
+    with session.allowance(generations=1000):
+        assert session.evaluate(_text("a")).reason == "budget"
+    assert session.evaluate(_text("a")).status == "accepted"
+
+
+def test_a_batch_reserves_what_it_admits(store):
+    fits = {text: (f"fit-{text}", 400, 400) for text in ROLLOUT_TEXTS}
+    session = _rollout_session(store, fits=fits, max_generations=1000)
+    session.prepare([_text(text) for text in ROLLOUT_TEXTS])
+    prepared = session.factory.prepared[-1]
+    recipe_of = {text: session.study.bind(_text(text)).recipe().id for text in ROLLOUT_TEXTS}
+    assert prepared == [recipe_of["a"], recipe_of["b"]]
+    assert session.generations == 800 and session._reserved == {}
+
+
+def test_a_shared_fit_is_reserved_once(store):
+    fits = {text: ("shared", 600, 600) for text in ROLLOUT_TEXTS[:2]}
+    session = _rollout_session(store, fits=fits, max_generations=1000)
+    session.prepare([_text("a"), _text("b")])
+    assert len(session.factory.prepared[-1]) == 2 and session.generations == 600
+
+
+def test_a_reservation_ends_when_the_fit_has_run(store):
+    session = _rollout_session(store, fits={"a": ("fit-a", 400, 350)}, max_generations=1000)
+    recipe = session.study.bind(_text("a")).recipe()
+    session.admit_fits(recipes=[recipe])
+    assert session._reserved == {"fit-a": 400}
+    session.fit([recipe])
+    assert session._reserved == {} and session.generations == 350
+    session.admit_fits(recipes=[recipe])
+    assert session._reserved == {}
+
+
+def test_without_a_limit_on_generations_the_factory_is_not_asked(store):
+    session = _rollout_session(store, fits={"a": ("fit-a", 400, 350)})
+    assert session.evaluate(_text("a")).status == "accepted"
+    assert session.factory.rollout_queries == 0 and session.generations >= 350
+
+
+def test_a_fit_without_a_bound_is_admitted_and_counted(store):
+    session = _rollout_session(store, fits={"a": ("fit-a", None, 300)}, max_generations=100_000)
+    result = session.evaluate(_text("a"))
+    assert result.status == "accepted" and session.generations - result.generations == 300

@@ -1,5 +1,6 @@
 """ITI argument validation."""
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.internals.data import ContrastivePairs, LabeledExamples, as_labeled_examples
@@ -39,6 +40,8 @@ class ITIArgs(BaseArgs):
         from_position: Required when token_scope == "from_position".
         use_norm_preservation: If True, wrap transform in NormPreservingTransform.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("data",)
 
     # steering vector source (provide exactly one)
     steering_vector: "SteeringVector | ArtifactSource | None" = None

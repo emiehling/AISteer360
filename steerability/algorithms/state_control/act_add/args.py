@@ -1,5 +1,6 @@
 """ActAdd argument validation."""
 from dataclasses import dataclass
+from typing import ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.state_control.common.sources import ArtifactSource
@@ -30,6 +31,8 @@ class ActAddArgs(BaseArgs):
         use_norm_preservation: If True, wrap the transform in
             NormPreservingTransform to prevent distribution shift.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("positive_prompt", "negative_prompt")
 
     # steering vector source (provide exactly one path)
     steering_vector: "SteeringVector | ArtifactSource | None" = None

@@ -38,9 +38,35 @@ The `split_items` function ranks the benchmark's groups by a hash of the seed an
 groups to the held-out pool until it contains at least `held_out` items. The split depends only on the seed and the
 items, which means that an edit of a task file or an upgrade of Inspect does not move it. Since groups are kept whole,
 related samples (such as shuffled variants of one question) are never in both pools. Estimates during the search use the
-search pool, and only its aggregate numbers reach a proposer. The held-out pool is read once, by certification. Fit-data
-items (e.g., the contrastive pairs of a steering vector) can be listed per benchmark in the study's `fit_item_ids`, and
-the study refuses pools that contain them.
+search pool, and only its aggregate numbers reach a proposer. The held-out pool is read once, by certification.
+
+Benchmark items that are used as fit data (e.g., the contrastive pairs of a steering vector) belong in neither pool. We
+record each dataset of the study with the items it was drawn from in a `Resources` record, which gives the fit items
+of each benchmark:
+
+```python
+from steerability.optimization import Resource, Resources, check_resources
+
+resources = Resources(
+    items={
+        "pairs": Resource(value=pairs, drawn_from={formality.id: pair_item_ids}),
+        "text": Resource(value=formal_text),
+    },
+)
+fit_items = resources.fit_item_ids()
+pools = {
+    gsm8k.id: split_items(benchmark=gsm8k, held_out=5000, seed=0, exclude=fit_items.get(gsm8k.id, ())),
+    formality.id: split_items(benchmark=formality, held_out=500, seed=0, exclude=fit_items.get(formality.id, ())),
+}
+```
+
+The `exclude` argument removes the fit items and every item that shares a group with one of them from both pools.
+Since the removal comes after the split, fit data moves no other item between the pools, and the held-out pool can
+contain fewer than `held_out` items. The study takes the fit items as `fit_item_ids=resources.fit_item_ids()`. It
+refuses pools that contain a fit item or an item in the group of one, and it refuses a fit item id that is no item of
+its benchmark. Once the space is built, `check_resources(space=space, resources=resources)` gives the data arguments
+(the `data_fields` of each entry's `Args`) whose value is not a value of the record. Since a value is compared by
+identity, the entries take their data with `resources.value(name="pairs")`.
 
 Note that `inspect_evals/gsm8k` evaluates only the 1,319 test items and takes its few-shot examples from the train
 split. The local task `examples/notebooks/optimization/formality_gsm8k/scripts/gsm8k_all.py` is a zero-shot task over
@@ -229,6 +255,13 @@ model work. A candidate stopped by a limit (`max_candidates`, `max_generations`,
 returned with the reason `budget` or `timeout` and is not recorded. Its evidence rows stay in the store, and a later
 session resumes from them.
 
+The limit on generations counts model calls, i.e., the rows that measurements generate and the completions that fits
+ask their sessions for (for instance, the rollouts of a `GEPA` fit). A fit whose control declares the number of its
+completions (`steer_rollouts`) is held back when it does not fit into what is left, and its candidate is returned
+with the reason `budget`. A fit without such a bound runs while the limit leaves any room and is counted afterwards.
+Note that a training's own generations are not counted, and they are bounded by the limit on structural fits and by
+`max_fit_seconds` (see [Weight changes](#weight-changes)).
+
 ## Sizes and feasibility
 
 A study sizes each constraint from its baseline. The design variance is the variance of the baseline's search-pool
@@ -293,9 +326,10 @@ best = archive.best()
 ```
 
 The initial candidates are recorded with the proposer name `"initial"`, and a candidate that is already in the archive
-costs nothing. A `SearchPhase` limits its engine by the number of recorded candidates (`candidates`), the generated
-rows (`generations`), the wall time (`seconds`), and the structural fits (`structural_fits`, see
-[Weight changes](#weight-changes)). These limits apply in addition to the limits of the run (`max_candidates`,
+costs nothing. A `SearchPhase` limits its engine by the number of recorded candidates (`candidates`), the model calls
+(`generations`, which count the rows of measurements and the completions of fits), the wall time (`seconds`), and the
+structural fits (`structural_fits`, see [Weight changes](#weight-changes)). These limits apply in addition to the
+limits of the run (`max_candidates`,
 `max_generations`, `max_seconds`, and `max_structural_fits`). A phase ends when its allowance or the limits of the run
 are spent, or when its engine has nothing new to propose. The session groups candidates into rounds of
 `settings.round_candidates`. Each new round draws new item batches and re-scores the best accepted results on them,
@@ -311,7 +345,8 @@ uniformly and then one value per proposer axis. Both take `structures=`, which r
 structures. A grid therefore covers the discrete structures of a study whose other structures contain text. The
 `RandomProposer` cannot draw text and logs a warning for each `Text` axis, which keeps its empty default value. It
 searches prompts when the axis is a `Choice` of strings. The run asks a proposer for `settings.round_candidates`
-candidates at a time, prepares their fits together, and evaluates them in order. A custom proposer subclasses
+candidates at a time, prepares their fits together, and evaluates them in order. The `AdvisedProposer` proposes the
+values that the findings of a run advise (see [Weight changes](#weight-changes)). A custom proposer subclasses
 `BaseProposer`, implements `ask(view, n)`, and overrides `tell(candidate, result)` when it learns from results.
 
 ### OpenEvolve
@@ -342,15 +377,21 @@ point. The `islands_per_structure` argument gives a structure several islands, e
 
 The system message of an island states the goal and describes the island's own structure only. The goal is written by
 the study's author, and it must not contain benchmark item text. An island admits only programs of its own structure
-whose candidates the archive accepted with a positive fitness. Each candidate is admitted once per island, and programs
-do not migrate between islands. The population of an island keeps one program per level bin (a point's level is its
+whose candidates the archive accepted with a positive fitness. Each candidate is admitted once per island. Programs
+migrate only between the islands of one structure, which has several islands when `islands_per_structure` is above 1.
+Every `migration_interval` generations, each island sends its best accepted program to the next island of its
+structure. The population of an island keeps one program per level bin (a point's level is its
 largest loss as a share of the margin), since certification spreads its finalists over levels. Re-scored results
-are consulted when a program is admitted and when two programs fall in the same bin. The replies of the evaluator also
+are consulted when a program is admitted and when two programs fall in the same bin. Each island also keeps its own
+share of OpenEvolve's elite programs, from which most of its parents are drawn. An elite that the archive no longer
+accepts is replaced when the island next admits a program. The replies of the evaluator also
 list the recent rejections of the candidate's structure and the programs that could not be evaluated, and the model
 sees them with the programs it is shown.
 
-A structure without proposer axes has one candidate, which the engine evaluates once without an island. A run
-directory with an OpenEvolve checkpoint resumes from it with its island assignment. The engine logs a warning for a
+A structure gets an island only while it has a candidate left to evaluate. For instance, a structure without proposer
+axes has one candidate, which the engine evaluates once without an island. An island whose structure has no candidate
+left gets no further iteration, and the engine returns when no island has a candidate left. A run directory with an
+OpenEvolve checkpoint resumes from it with its island assignment. The engine logs a warning for a
 structure whose discrete settings have fewer combinations than its share of the iterations, since a `GridProposer` in
 an earlier phase evaluates each of them once.
 
@@ -382,6 +423,9 @@ is a callable that receives the messages and the tool schemas and returns the mo
 - **lookup**: the result of one candidate.
 - **note**: a note appended to `<run_dir>/notes.md`.
 - **propose**: the candidates of the batch, at most `settings.round_candidates`.
+
+With findings in the run, `describe` also gives what they say about a structure's settings, and a sixth tool
+(**consult**) gives what they say about any candidate (see [Weight changes](#weight-changes)).
 
 A proposed candidate of another structure, one that does not bind, or one that has been evaluated is refused with the
 reason, and the episode goes on until the model proposes a new candidate or reaches `max_steps` replies. An episode
@@ -439,6 +483,65 @@ archive = run_study(
 )
 ```
 
+Before we build the study, we can ask what published results say about the ranges of the space. A finding
+(`steerability.optimization.findings`) reads a template entry's arguments and facts resolved on the base model and the
+training data, and it says where to look on the entry's ranges. `LoRACapacity` points the rank `r` of an `SFT` LoRA
+entry at the rank whose capacity, i.e., the number of bits the adapter can store, equals the size of the training data
+in bits under the base model:
+
+```python
+from steerability.algorithms.core.sweeps import PipelineFactory
+from steerability.optimization import advise_space
+from steerability.optimization.findings import LoRACapacity
+
+factory = PipelineFactory(protocol, store=store)
+try:
+    for advice in advise_space(space=structures(optional(lora), optional(caa)), findings=[LoRACapacity()],
+                               factory=factory):
+        print(advice.structure, advice.line())
+finally:
+    factory.release()
+```
+
+Each line gives the path (`lora.r`), the rank the finding points to with a range from half to twice that rank, the
+values of `r` that lie in this range, the size of the data and the bits per unit of rank, the finding's limits, and its
+reference. A rank far above the range holds many times more than the data. Note that the finding gives the rank that
+stores the training data, which need not be the rank that steers best. A finding that does not apply to an entry (e.g.,
+a full fine-tune) gives no line and logs its reason at INFO level (`steerability.utils.verbosity.set_verbosity`). The
+facts are fit sources, and resolving them loads the base model once per store. We then write the range of `r` around the
+advised value.
+
+A run can also take findings (`findings=` of `run_study`). The session resolves their facts before it measures the
+baseline, logs the advice at the default candidate of each structure, and records it in the store. Each engine reads
+the findings from the session's view. For instance, a structure without results begins at the advised value, and the
+`AdvisedProposer` trains the advised value and the other values of the advised range first:
+
+```python
+from steerability.optimization.findings import finding_report
+from steerability.optimization.search.proposers import AdvisedProposer
+
+archive = run_study(
+    study=weights_study,
+    phases=[
+        SearchPhase(engine=AdvisedProposer(study=weights_study), structural_fits=2),
+        SearchPhase(engine=RandomProposer(study=weights_study, seed=0), structural_fits=0),
+    ],
+    store=store,
+    findings=[LoRACapacity()],
+    max_structural_fits=2,
+)
+for report in finding_report(study=weights_study, store=store):
+    print(report.line())
+```
+
+A finding changes the order in which an engine proposes candidates and removes none. Each candidate is judged by its own
+evaluation. Since the findings are not part of the study's identity, a run with findings and a run without them share
+every result on one store. The report sets each recorded piece of advice next to the values the archive tried, with the
+number of candidates and accepted candidates per value and whether the best accepted value lies in the advised range. An
+`OpenEvolveEngine` island and an `AgentProposer` read the advice as a paragraph of text, and the agent can also ask
+about any candidate with its `consult` tool. Note that the effect of this paragraph on a language model has not been
+measured, and the language-model phases of this guide therefore run without findings.
+
 The product of a training or merge (an adapter or a checkpoint) is a fit that the store keeps. It is trained once per
 distinct set of training arguments and installed from the store at every later steer, also in later sessions. The
 structures `lora` and `lora+caa` contain the same training entry, and a candidate of each with the same `r` uses one
@@ -490,10 +593,11 @@ function gives the structures whose default positions the engine cannot serve.
 Note that vLLM applies adapters in float16 or bfloat16 only, and an engine whose dtype option is float32 cannot serve
 them.
 
-Items of a study benchmark that are used as training data belong in the study's `fit_item_ids`, like the data of any
-other fit. A loader entry (`LoadLoRA`, `LoadCheckpoint`) is identified by its path, and the directory at that path must
-not change while its store is in use. A certificate records the content of the weights at certification, and the bundle
-of a loader refers to its path.
+Items of a study benchmark that are used as training data are recorded in the study's `Resources`, like the data of any
+other fit (see [Benchmarks and pools](#benchmarks-and-pools)), and the entry takes its dataset with
+`resources.value(name="text")`. A loader entry (`LoadLoRA`, `LoadCheckpoint`) is identified by its path, and the
+directory at that path must not change while its store is in use. A certificate records the content of the weights at
+certification, and the bundle of a loader refers to its path.
 
 The `max_fit_seconds` argument of `run_study` limits the time of each training. A training whose entry a new interpreter
 can rebuild then runs in a child process, which is stopped at the limit. The candidate of a stopped training is recorded

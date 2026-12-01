@@ -143,6 +143,8 @@ nav:
     - Optimization:
         - Study: reference/optimization/study.md
         - Space: reference/optimization/space.md
+        - Findings: reference/optimization/findings.md
+        - Resources: reference/optimization/resources.md
         - Measurement: reference/optimization/measurement.md
         - Evaluation: reference/optimization/evaluation.md
         - Search: reference/optimization/search.md

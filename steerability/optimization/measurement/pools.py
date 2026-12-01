@@ -15,7 +15,7 @@ items. A later study can then tell whether its held-out items were already used.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -46,7 +46,7 @@ class PoolSplit:
         object.__setattr__(self, "held_out", tuple(str(item) for item in self.held_out))
 
 
-def split_items(benchmark: Benchmark, *, held_out: int, seed: int) -> PoolSplit:
+def split_items(benchmark: Benchmark, *, held_out: int, seed: int, exclude: Collection[str] = ()) -> PoolSplit:
     """Split a prepared benchmark's items into a search pool and a held-out pool, keeping groups whole.
 
     Each group (an ungrouped item is its own group) is ranked by `derive_seed(seed, "split", key)`, where the key is
@@ -55,22 +55,36 @@ def split_items(benchmark: Benchmark, *, held_out: int, seed: int) -> PoolSplit:
     The split depends only on the seed, the item ids, and the groups (not on the benchmark's id), and an item that is
     added or removed moves no other item between the pools.
 
+    The items of `exclude` (e.g., the items a fit uses, `Resources.fit_item_ids`) and every item that shares a group
+    with one of them are removed from both pools after the split. Fit data therefore moves no other item between the
+    pools, and the held-out pool can then contain fewer than `held_out` items, which the study's checks of its pool
+    sizes judge.
+
     Args:
         benchmark: The benchmark, prepared on a store.
-        held_out: The smallest number of held-out items.
+        held_out: The smallest number of held-out items before the excluded items are removed.
         seed: The split seed.
+        exclude: The ids of items that neither pool may contain, with their groups.
 
     Returns:
         The split.
 
     Raises:
-        ValueError: If `held_out` is negative or exceeds the number of items.
+        ValueError: If `held_out` is negative or exceeds the number of items, or an id of `exclude` is no item of the
+            benchmark.
     """
     item_ids = list(benchmark.item_ids())
     if held_out < 0 or held_out > len(item_ids):
         raise ValueError(f"held_out must be between 0 and the {len(item_ids)} items of {benchmark.name!r}; "
                          f"got {held_out}.")
+    excluded = {str(item) for item in exclude}
+    unknown = excluded - set(item_ids)
+    if unknown:
+        raise ValueError(f"{benchmark.name}: {len(unknown)} excluded ids are no items of the benchmark: "
+                         f"{_examples(unknown)}.")
     groups = benchmark.groups()
+    excluded_groups = {groups[item] for item in excluded if item in groups}
+    removed = excluded | {item for item in item_ids if item in groups and groups[item] in excluded_groups}
     members: dict[str, list[str]] = {}
     for item_id in item_ids:
         key = f"group:{groups[item_id]}" if item_id in groups else f"item:{item_id}"
@@ -82,8 +96,8 @@ def split_items(benchmark: Benchmark, *, held_out: int, seed: int) -> PoolSplit:
             break
         held_out_items.update(members[key])
     return PoolSplit(
-        search=tuple(item_id for item_id in item_ids if item_id not in held_out_items),
-        held_out=tuple(item_id for item_id in item_ids if item_id in held_out_items),
+        search=tuple(item_id for item_id in item_ids if item_id not in held_out_items and item_id not in removed),
+        held_out=tuple(item_id for item_id in item_ids if item_id in held_out_items and item_id not in removed),
     )
 
 
@@ -98,8 +112,9 @@ def check_pools(study: Study) -> None:
 
     Every benchmark of the study (objective and constraints) needs a split of its own items with a search pool that is
     not empty, and a constraint also needs a held-out pool that is not empty. The two pools of one benchmark must share
-    no item id and no group id, neither pool may repeat an item, and neither may contain an item of
-    `study.fit_item_ids`. The benchmarks must be prepared.
+    no item id and no group id, and neither pool may repeat an item. Every id of `study.fit_item_ids` must be an item
+    of its benchmark, and neither pool may contain a fit item or an item that shares a group with one. The benchmarks
+    must be prepared.
 
     Args:
         study: The study.
@@ -141,9 +156,19 @@ def check_pools(study: Study) -> None:
         if shared_groups:
             raise ValueError(f"{benchmark.name}: {len(shared_groups)} groups are in both pools: "
                              f"{_examples(shared_groups)}.")
-        fit_items = study.fit_item_ids.get(benchmark.id, frozenset()) & (set(split.search) | set(split.held_out))
+        declared = study.fit_item_ids.get(benchmark.id, frozenset())
+        fit_items = declared & (set(split.search) | set(split.held_out))
         if fit_items:
             raise ValueError(f"{benchmark.name}: {len(fit_items)} fit items are in a pool: {_examples(fit_items)}.")
+        not_items = declared - known
+        if not_items:
+            raise ValueError(f"{benchmark.name}: {len(not_items)} fit item ids are no items of the benchmark: "
+                             f"{_examples(not_items)}.")
+        fit_groups = {groups[item] for item in declared if item in groups}
+        grouped = {item for item in (*split.search, *split.held_out) if item in groups and groups[item] in fit_groups}
+        if grouped:
+            raise ValueError(f"{benchmark.name}: {len(grouped)} pool items share a group with a fit item: "
+                             f"{_examples(grouped)}.")
 
 
 def held_out_id(benchmark: Benchmark, split: PoolSplit) -> str:

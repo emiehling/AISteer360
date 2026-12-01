@@ -53,6 +53,8 @@ _ACTIVE: contextvars.ContextVar[FitCache | None] = contextvars.ContextVar("steer
 
 _WARNED_KINDS: set[str] = set()
 
+_WARNED_STATES: set[str] = set()
+
 
 def _qualname(value_type: type) -> str:
     return f"{value_type.__module__}.{value_type.__qualname__}"
@@ -592,6 +594,19 @@ def _hook_route(control: BaseControl) -> bool:
     return bool(control.steer_fits())
 
 
+def _warn_unreadable_state(*, control: BaseControl, key: str, error: Exception) -> None:
+    """Log once per fit key and process that a stored state cannot be frozen."""
+    if key in _WARNED_STATES:
+        return
+    _WARNED_STATES.add(key)
+    logger.warning(
+        "The stored fit %s of %s cannot be read back (%s: %s). The row is kept, so the control refits at every "
+        "steer and shares no evidence between processes. With no process using the store, remove rows with an "
+        "empty state in the store's directory: sqlite3 index.sqlite \"DELETE FROM fits WHERE value = '{}';\"",
+        key, type(control).__name__, type(error).__name__, error,
+    )
+
+
 def apply_control_hits(controls: list[BaseControl], cache: FitCache) -> tuple[list[BaseControl], list[BaseControl]]:
     """Replace each control whose fit is stored by its frozen form.
 
@@ -599,7 +614,9 @@ def apply_control_hits(controls: list[BaseControl], cache: FitCache) -> tuple[li
     application arguments come from the current recipe and only the fitted state from the cache.
     The frozen arguments are encoded in save mode and decoded before the control is constructed,
     which turns path markers into store paths. A frozen form that is not a single entry of the
-    control's own method counts as a miss.
+    control's own method counts as a miss. A stored state that `frozen_form` cannot read (it
+    raises `KeyError` or `NotFreezableError`) is logged once per fit key and process at warning
+    level, since the stored row is kept and the control then refits at every steer.
 
     Args:
         controls: The recipe's controls.
@@ -631,8 +648,9 @@ def apply_control_hits(controls: list[BaseControl], cache: FitCache) -> tuple[li
         state = cache.get(digest)
         try:
             form = control.frozen_form(state or {})
-        except (NotFreezableError, KeyError):
+        except (NotFreezableError, KeyError) as exc:
             form = None
+            _warn_unreadable_state(control=control, key=cache.key(digest), error=exc)
         own_key = method_key_for(type(control))
         if not isinstance(form, tuple) or form[0] != own_key:
             result.append(control)

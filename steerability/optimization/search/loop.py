@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from steerability.algorithms.core.store import Store
     from steerability.algorithms.core.sweeps import PipelineFactory
     from steerability.optimization.evaluation.archive import Archive
+    from steerability.optimization.findings.contract import Finding
     from steerability.optimization.study import Candidate, Study
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,8 @@ class SearchPhase:
     Attributes:
         engine: The search engine.
         candidates: The number of candidates the phase may record, or None.
-        generations: The number of rows the phase may generate, or None.
+        generations: The number of model calls the phase may make (rows of measurements and completions of fits),
+            or None.
         seconds: The wall time the phase may run, or None.
         structural_fits: The number of new structural fits (trainings and merges) the phase may run, or None.
 
@@ -67,6 +69,7 @@ def run_study(
     max_structural_fits: int | None = None,
     max_fit_seconds: float | None = None,
     allow_infeasible: bool = False,
+    findings: Sequence[Finding] = (),
 ) -> Archive:
     """Run a study: evaluate the initial candidates, then run each phase's engine in order on one session.
 
@@ -74,7 +77,8 @@ def run_study(
 
     1. `phases` is checked to be a sequence of `SearchPhase`, and every initial candidate is bound
        (`study.candidate_id`), before the session starts. A typo therefore fails before the baseline is measured.
-    2. The session is built and started.
+    2. The session is built and started. With `findings`, the session resolves their facts and records their advice
+       at its start, and every engine reads them from the session's view.
     3. The fits of the initial candidates are prepared together, and each is evaluated with the proposer name
        `"initial"` until the session is exhausted. A candidate that is already in the archive costs nothing.
     4. Each phase's engine runs within the phase's allowance and receives the initial candidates. A phase does not
@@ -96,11 +100,14 @@ def run_study(
         initial_candidates: Candidates to evaluate before the first phase.
         factory: The pipeline factory, or None to build one (released when the session closes).
         max_candidates: The number of candidates the run may record, or None.
-        max_generations: The number of rows the run may generate, or None.
+        max_generations: The number of model calls the run may make (rows of measurements and completions of
+            fits), or None.
         max_seconds: The wall time the run may take from the session's start, or None.
         max_structural_fits: The number of distinct structural fits (trainings and merges) the run may run, or None.
         max_fit_seconds: The time each structural fit may take in a child process (`StudySession`), or None.
         allow_infeasible: Whether to run a study that fails the feasibility check.
+        findings: The findings of the run (`StudySession`), which order the candidates of the engines that read them
+            and never remove a candidate.
 
     Returns:
         The study's archive.
@@ -133,6 +140,7 @@ def run_study(
         max_structural_fits=max_structural_fits,
         max_fit_seconds=max_fit_seconds,
         allow_infeasible=allow_infeasible,
+        findings=findings,
     )
     try:
         session.start()

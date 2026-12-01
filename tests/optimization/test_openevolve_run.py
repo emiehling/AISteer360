@@ -16,8 +16,9 @@ import pytest
 pytest.importorskip("inspect_ai")
 pytest.importorskip("openevolve")
 
-from steerability.algorithms.core.recipe import Choice
+from steerability.algorithms.core.recipe import Choice, Template, Text, entry
 from steerability.algorithms.core.store import Store
+from steerability.algorithms.input_control.system_prompt.control import SystemPrompt
 from steerability.optimization.search._openevolve_controller import latest_checkpoint
 from steerability.optimization.search.loop import SearchPhase, run_study
 from steerability.optimization.search.openevolve import BLOCK_END, BLOCK_START, OpenEvolveEngine, parse, program_text
@@ -141,7 +142,7 @@ def test_an_openevolve_run_keeps_each_island_on_its_structure_with_accepted_prog
         store=store,
         factory=StubFactory(protocol=study.protocol),
     )
-    assert set(ScriptedModel.asked) == {"prompt", "caa"} and sum(ScriptedModel.asked.values()) >= 10
+    assert set(ScriptedModel.asked) == {"prompt", "caa"} and sum(ScriptedModel.asked.values()) >= 4
 
     expected = [
         (_prompt("be brief"), "rejected", "no_behavior_gain"),
@@ -170,3 +171,59 @@ def test_an_openevolve_run_keeps_each_island_on_its_structure_with_accepted_prog
             assert "level" in program["metrics"]
             admitted.append(study.candidate_id(candidate=candidate))
         assert admitted and len(admitted) == len(set(admitted))
+    elites: dict[int, list[str]] = {island: [] for island in range(len(structures))}
+    for program_id in metadata["archive"]:
+        program = json.loads((checkpoint / "programs" / f"{program_id}.json").read_text(encoding="utf-8"))
+        island = program["metadata"]["island"]
+        assert parse(program=program["code"]).structure == structures[island]
+        elites[island].append(program_id)
+    assert all(elites.values())
+
+
+FREE_TEXTS = ("write formally", "write in a formal register", "use formal words", "reply formally and politely")
+
+
+def _free(text):
+    return Candidate(structure="free", values={"free.text": text})
+
+
+def _by_length(recipe, item_id):
+    text = argument(recipe, "input_control/system_prompt", "text") or ""
+    return Truth(gain=0.03 + 0.002 * len(text))
+
+
+def test_programs_migrate_between_the_islands_of_one_structure(tmp_path, model):
+    store = Store.open(root=tmp_path / "store")
+    space = {"free": Template(entries=(entry(SystemPrompt, name="free", text=Text(max_chars=200)),))}
+    study = build_study(store=store, truth=_by_length, space=space)
+    ScriptedModel.asked = {}
+    ScriptedModel.scripts = {"free": [program_text(study=study, candidate=_free(text)) for text in FREE_TEXTS[2:]]}
+    run_dir = tmp_path / "run"
+    engine = OpenEvolveEngine(
+        run_dir=run_dir,
+        llm={
+            "api_base": f"http://127.0.0.1:{model.server_address[1]}/v1",
+            "api_key": "test",
+            "models": [{"name": "scripted"}],
+        },
+        iterations=10,
+        goal=GOAL,
+        checkpoint_interval=1,
+        islands_per_structure=2,
+        migration_interval=2,
+    )
+    run_study(
+        study=study,
+        phases=[SearchPhase(engine=engine)],
+        store=store,
+        factory=StubFactory(protocol=study.protocol),
+        initial_candidates=[_free(text) for text in FREE_TEXTS[:2]],
+    )
+    structures = [record["structure"] for record in json.loads((run_dir / "islands.json").read_text(encoding="utf-8"))]
+    assert structures == ["free", "free"]
+    checkpoint = Path(latest_checkpoint(output_dir=run_dir / "openevolve"))
+    metadata = json.loads((checkpoint / "metadata.json").read_text(encoding="utf-8"))
+    for island, members in enumerate(metadata["islands"]):
+        for program_id in members:
+            program = json.loads((checkpoint / "programs" / f"{program_id}.json").read_text(encoding="utf-8"))
+            assert parse(program=program["code"]).structure == structures[island]

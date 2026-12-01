@@ -17,6 +17,7 @@ from steerability.algorithms.core.execution.contracts import Capability
 from steerability.algorithms.core.execution.payloads import CheckpointArtifact, LoRAArtifact
 from steerability.algorithms.core.fits import (
     FitCache,
+    apply_control_hits,
     control_fit_digests,
     fit_cache_scope,
     fit_digests,
@@ -29,12 +30,14 @@ from steerability.algorithms.core.fits import (
     stores_a_fit,
     weights_context,
 )
+from steerability.algorithms.core.identity import versioned
 from steerability.algorithms.core.product_fit import _start, _stop, transport_problems
 from steerability.algorithms.core.protocol import Protocol
 from steerability.algorithms.core.recipe import Recipe, RecipeError, entry
 from steerability.algorithms.core.registry import REGISTRY, register_method
 from steerability.algorithms.core.store import Store
 from steerability.algorithms.core.sweeps import PipelineFactory
+from steerability.algorithms.input_control.base import InputControl
 from steerability.algorithms.input_control.few_shot.control import FewShot
 from steerability.algorithms.input_control.system_prompt.control import SystemPrompt
 from steerability.algorithms.state_control.caa.control import CAA
@@ -149,6 +152,38 @@ class PassThrough(StructuralControl):
 
     def steer(self, model, tokenizer=None, session=None, **kwargs):
         return model
+
+
+@dataclass
+class MemoryInputArgs(BaseArgs):
+    """Arguments of `MemoryInput`.
+
+    Attributes:
+        seed: The fit's one input.
+    """
+
+    seed: int = 0
+
+
+class MemoryInput(InputControl):
+    """An input control whose fit is a memory that its frozen form reads from the stored state, fitted by rollouts."""
+
+    Args = MemoryInputArgs
+
+    def steer_access(self):
+        return ModelAccess.ROLLOUTS
+
+    def steer_fits(self):
+        return (("MemoryInput", "direction"),)
+
+    def fit_identity(self):
+        return {"seed": self.seed}
+
+    def frozen_form(self, state):
+        return "input_control/memory_input", {"seed": self.seed, "memory": state["memory"]}
+
+    def adapt(self, input_ids, runtime_kwargs=None):
+        return input_ids
 
 
 def _lora(state):
@@ -421,6 +456,117 @@ class TestFactory:
         finally:
             factory.release()
         assert len(fit_calls) == 1
+
+
+@dataclass
+class CountingSource:
+    """A fit source that records its resolutions and reads the model's hidden size."""
+
+    label: str
+    resolutions: ClassVar[list] = []
+
+    def resolve(self, model, tokenizer, *, session=None):
+        CountingSource.resolutions.append(self.label)
+        return {"hidden": int(model.config.hidden_size)}
+
+
+@dataclass
+class SpoilingSource:
+    """A fit source that changes the model's config and weights in place."""
+
+    label: str = "spoil"
+
+    def resolve(self, model, tokenizer, *, session=None):
+        model.config.spoiled = True
+        with torch.no_grad():
+            model.get_input_embeddings().weight.zero_()
+        return {"spoiled": True}
+
+
+def test_resolve_sources_stores_a_value_and_serves_it_without_a_model(tmp_path):
+    CountingSource.resolutions = []
+    factory, _ = _factory(tmp_path)
+    try:
+        first = factory.resolve_sources(sources=[CountingSource(label="a")])
+        assert factory.shared_base_fingerprint is None and factory.stats.model_loads == 1
+        second = factory.resolve_sources(sources=[CountingSource(label="a")])
+        assert factory.shared_base_fingerprint is None and factory.stats.model_loads == 1
+    finally:
+        factory.release()
+    assert first == second and CountingSource.resolutions == ["a"]
+    assert (factory.stats.fits_run, factory.stats.fits_reused) == (1, 1)
+
+
+def test_a_recipe_steered_after_resolve_sources_runs_on_a_clean_model(tmp_path):
+    factory, store = _factory(tmp_path)
+    try:
+        factory.resolve_sources(sources=[SpoilingSource()])
+        with factory.steered(_caa()) as steered:
+            spoiled_after = steered.pipeline.generate(text="hello", max_new_tokens=3, do_sample=False)
+    finally:
+        factory.release()
+    clean = PipelineFactory(factory.protocol, store=store, device_map=None)
+    try:
+        with clean.steered(_caa()) as steered:
+            expected = steered.pipeline.generate(text="hello", max_new_tokens=3, do_sample=False)
+    finally:
+        clean.release()
+    assert spoiled_after == expected
+
+
+@versioned("1")
+def _zero_score(output, row):
+    return 0.0
+
+
+def _gepa(**args):
+    from steerability.algorithms.input_control.gepa.control import GEPA
+
+    return entry(GEPA, seed_instruction="be formal", train_set=[{"input": "a"}, {"input": "b"}], row_scorer=_zero_score,
+                 budget=4, pareto_set_size=1, minibatch_size=1, **args)
+
+
+def test_pending_fit_rollouts_lists_the_declared_fits_that_are_not_stored(tmp_path):
+    from steerability.algorithms.core.fits import fit_digest
+    from steerability.algorithms.core.registry import method_key_for
+
+    register_method(category="input", name="memory_input", control_cls=MemoryInput, args_cls=MemoryInputArgs)
+    try:
+        factory, store = _factory(tmp_path)
+        alone = Recipe(entries=(_gepa(),))
+        with_prompt = Recipe(entries=(_gepa(), entry(SystemPrompt, text="a")))
+        unbounded = Recipe(entries=(entry(MemoryInput, seed=1),))
+        pending = factory.pending_fit_rollouts(recipes=[alone, with_prompt, unbounded])
+        (control,) = alone.instantiate()
+        assert pending == {factory._cache(alone).key(control_fit_digests(control)[0]): control.steer_rollouts()}
+        assert control.steer_rollouts() == 4 + 3 * 4
+        cache = factory._cache(alone)
+        cache.put(fit_digest(method_key_for(type(control)), control.fit_identity()), {}, 0.0)
+        assert factory.pending_fit_rollouts(recipes=[alone, with_prompt]) == {}
+    finally:
+        REGISTRY["input_control"].pop("memory_input", None)
+
+
+def test_a_stored_state_that_cannot_be_frozen_is_reported_once(tmp_path, monkeypatch, caplog):
+    from steerability.algorithms.core import fits
+    from steerability.algorithms.core.registry import method_key_for
+
+    monkeypatch.setattr(fits, "_WARNED_STATES", set())
+    register_method(category="input", name="memory_input", control_cls=MemoryInput, args_cls=MemoryInputArgs)
+    try:
+        cache = FitCache(Protocol.create(MODEL), "base", Store.open(tmp_path))
+        control = MemoryInput(seed=3)
+        digest = fits.fit_digest(method_key_for(MemoryInput), control.fit_identity())
+        cache.put(digest, {}, 0.0)
+        with caplog.at_level("WARNING", logger="steerability.algorithms.core.fits"):
+            for _ in range(2):
+                _, pending = apply_control_hits([control], cache)
+                assert pending == [control]
+    finally:
+        REGISTRY["input_control"].pop("memory_input", None)
+    warnings = [record.getMessage() for record in caplog.records if "cannot be read back" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "MemoryInput" in warnings[0] and cache.key(digest) in warnings[0]
 
 
 class TestProducts:

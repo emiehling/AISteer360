@@ -22,8 +22,13 @@ from steerability.optimization.evaluation.session import StudySession
 from steerability.optimization.search import openevolve as openevolve_engine
 from steerability.optimization.search._openevolve_controller import (
     Admitted,
+    IslandSelector,
     admit_program,
+    archive_decision,
+    choose_island,
     latest_checkpoint,
+    migration_due,
+    migration_moves,
     replace_program,
 )
 from steerability.optimization.search.openevolve import (
@@ -128,7 +133,7 @@ def test_the_run_files_follow_the_islands(study, tmp_path):
     database = config["database"]
     initial = database.pop("island_initial_programs")
     assert database == {"num_islands": 3, "feature_dimensions": ["level"], "feature_bins": {"level": 6},
-                        "archive_size": 15, "max_snapshot_artifacts": None}
+                        "archive_size": 15, "migration_interval": 50, "max_snapshot_artifacts": None}
     assert initial[0] is None and all(Path(path).is_absolute() for path in initial[1:])
     programs = [paths["initial_program"], *(Path(path) for path in initial[1:])]
     assert [parse(program=path.read_text(encoding="utf-8")) for path in programs] == islands
@@ -199,7 +204,7 @@ def offline(monkeypatch):
     """The engine with OpenEvolve required and launched as no-ops; each call of the search records the session."""
     searches = []
     monkeypatch.setattr(openevolve_engine, "require_openevolve", lambda: None)
-    monkeypatch.setattr(OpenEvolveEngine, "_search", lambda self, *, session: searches.append(session))
+    monkeypatch.setattr(OpenEvolveEngine, "_search", lambda self, *, session, **kwargs: searches.append(session))
     return searches
 
 
@@ -277,6 +282,34 @@ class TestEngine:
         assert config["prompt"]["island_system_messages"][0] == expected
         assert session.archive.latest(candidate_id=session.study.candidate_id(candidate=_prompt("be kind"))) is None
 
+    def test_a_structure_whose_candidates_are_all_recorded_gets_no_island(self, tmp_path, offline):
+        session = _session(Store.open(root=tmp_path / "store"), _space())
+        for layer_id in (1, 2):
+            session.evaluate(candidate=_layer(layer_id))
+        run_dir = tmp_path / "run"
+        _engine(run_dir).run(session=session)
+        assert offline == [session]
+        assert _islands(run_dir) == ["prompt"]
+
+    def test_a_scope_without_an_open_structure_does_not_launch_openevolve(self, tmp_path, offline):
+        session = _session(Store.open(root=tmp_path / "store"), _space())
+        for candidate in (*(_prompt(text) for text in ("be brief", "be formal", "be kind")), _layer(1), _layer(2)):
+            session.evaluate(candidate=candidate)
+        _engine(tmp_path / "run").run(session=session)
+        assert offline == [] and not (tmp_path / "run").exists()
+
+    def test_a_resumed_run_without_an_open_island_does_not_launch_openevolve(self, tmp_path, offline):
+        session = _session(Store.open(root=tmp_path / "store"), _space())
+        for layer_id in (1, 2):
+            session.evaluate(candidate=_layer(layer_id))
+        run_dir = tmp_path / "run"
+        (run_dir / "openevolve" / "checkpoints" / "checkpoint_3").mkdir(parents=True)
+        (run_dir / "islands.json").write_text(json.dumps([{"island": 0, "structure": "caa"}]), encoding="utf-8")
+        _engine(run_dir).run(session=session)
+        assert offline == [] and not (run_dir / "config.yaml").exists()
+        default = session.study.default_candidate(structure="prompt")
+        assert session.archive.latest(candidate_id=session.study.candidate_id(candidate=default)) is not None
+
     def test_a_checkpoint_without_islands_raises(self, tmp_path, offline):
         session = _session(Store.open(root=tmp_path / "store"), _space())
         run_dir = tmp_path / "run"
@@ -303,6 +336,38 @@ class TestEngine:
             OpenEvolveEngine(run_dir=tmp_path, llm=LLM, iterations=0, goal=GOAL)
         with pytest.raises(ValueError, match="rejection_digest"):
             OpenEvolveEngine(run_dir=tmp_path, llm=LLM, iterations=8, goal=GOAL, rejection_digest=-1)
+
+
+def test_choose_island_prefers_open_islands_with_the_fewest_pending():
+    structures = ["prompt", "caa", "prompt"]
+    assert choose_island(pending=[1, 0, 1], structures=structures, open_now={"prompt"}, assigned=[0, 0, 0]) == 0
+    assert choose_island(pending=[2, 0, 1], structures=structures, open_now={"prompt"}, assigned=[0, 0, 0]) == 2
+    assert choose_island(pending=[1, 0, 1], structures=structures, open_now={"prompt"}, assigned=[3, 0, 1]) == 2
+    assert choose_island(pending=[1, 1, 1], structures=structures, open_now={"prompt", "caa"},
+                         assigned=[1, 1, 1]) == 0
+
+
+def test_choose_island_counts_every_island_as_open_without_an_answer():
+    structures = ["prompt", "caa"]
+    assert choose_island(pending=[1, 0], structures=structures, open_now=None, assigned=[0, 0]) == 1
+    assert choose_island(pending=[1, 0], structures=structures, open_now={"other"}, assigned=[0, 0]) == 1
+    assert choose_island(pending=[1, 0], structures=structures, open_now=set(), assigned=[0, 0]) == 1
+
+
+def test_the_island_selector_never_raises_and_logs_a_closed_structure_once(caplog):
+    replies = iter([{"structures": ["prompt", "caa"]}, {"structures": ["prompt"]}, {"structures": ["prompt"]}])
+
+    def answer():
+        return next(replies)
+
+    selector = IslandSelector(structures=["prompt", "caa"], open_structures=answer)
+    context = SimpleNamespace(pending_counts=(0, 0))
+    with caplog.at_level(logging.INFO, logger="steerability.optimization.search._openevolve_controller"):
+        chosen = [selector(context) for _ in range(5)]
+    assert chosen == [0, 0, 0, 1, 1]
+    assert selector.assigned == [3, 2]
+    closed = [record for record in caplog.records if "no candidate left" in record.getMessage()]
+    assert len(closed) == 1 and "'caa'" in closed[0].getMessage()
 
 
 @dataclass
@@ -356,19 +421,26 @@ ESTIMATES = {
 STRUCTURES = ["prompt", "caa"]
 
 
-def _state(program_id, code, *, parent_id="parent", metrics=None):
+def _state(program_id, code, *, parent_id="parent", metrics=None, island=None, metadata=None):
     return SimpleNamespace(
         id=program_id,
         code=code,
         parent_id=parent_id,
         metrics={"combined_score": 0.2} if metrics is None else metrics,
+        metadata={**({} if island is None else {"island": island}), **(metadata or {})},
     )
 
 
-def _snapshot(*islands, programs=()):
+def _snapshot(*islands, programs=(), archive=(), archive_limit=15, generations=None, last_migration_generation=0,
+              migration_interval=50):
     return SimpleNamespace(
         islands=tuple(frozenset(island) for island in islands),
         programs={program.id: program for program in programs},
+        archive=frozenset(archive),
+        archive_limit=archive_limit,
+        generations=tuple(generations if generations is not None else [0] * len(islands)),
+        last_migration_generation=last_migration_generation,
+        migration_interval=migration_interval,
     )
 
 
@@ -441,6 +513,237 @@ def test_replace_follows_the_archive_not_the_metrics():
     assert replace_program(candidate=child, incumbent=incumbent, estimate=estimates(unaccepted))
     assert not replace_program(candidate=child, incumbent=incumbent, estimate=estimates(higher))
     assert replace_program(candidate=child, incumbent=incumbent, estimate=estimates(lower))
+
+
+def _estimate(code):
+    return ESTIMATES[code]
+
+
+def _elites(*placed, limit=4, islands=2, candidate=None, outside=()):
+    """A snapshot whose elite list holds `placed` programs `(id, code, island)` and the candidate in its island."""
+    programs = [_state(program_id, code, island=island) for program_id, code, island in placed]
+    members = [set() for _ in range(islands)]
+    for program_id, _, island in placed:
+        if program_id not in outside:
+            members[island].add(program_id)
+    if candidate is not None:
+        programs.append(candidate)
+        members[candidate.metadata["island"]].add(candidate.id)
+    return _snapshot(*members, programs=programs, archive=[program_id for program_id, _, _ in placed],
+                     archive_limit=limit)
+
+
+def _passes_openevolves_rules(snapshot, candidate, decision):
+    add, evict = decision
+    if type(add) is not bool or (evict is not None and not isinstance(evict, str)):
+        return False
+    if not add and evict is not None:
+        return False
+    if add and candidate.id in snapshot.archive and evict is not None:
+        return False
+    if add and candidate.id not in snapshot.archive:
+        if evict is not None and evict not in snapshot.archive:
+            return False
+        if len(snapshot.archive) >= snapshot.archive_limit and evict is None:
+            return False
+    return True
+
+
+def _elite_cases():
+    kind = _state("c", "kind", island=0)
+    layer = _state("c", "layer", island=1)
+    zero = _state("c", "zero", island=1)
+    return [
+        ("first", _elites(candidate=_state("c", "kind", parent_id=None, island=0)), _state("c", "kind", island=0),
+         (True, None)),
+        ("stale", _elites(("e1", "rejected", 0), ("e2", "brief", 0), candidate=kind), kind, (True, "e1")),
+        ("lost cell", _elites(("e1", "kind", 0), ("e2", "brief", 0), candidate=kind, outside={"e1"}), kind,
+         (True, "e1")),
+        ("better", _elites(("e1", "kind", 1), ("e2", "brief", 1), ("e3", "kind", 0), candidate=layer), layer,
+         (True, "e2")),
+        ("worse", _elites(("e1", "kind", 1), ("e2", "brief", 1), ("e3", "kind", 0), candidate=zero), zero,
+         (False, None)),
+        ("full, at share", _elites(("e1", "kind", 0), ("e2", "brief", 0), ("e3", "kind", 1), ("e4", "brief", 1),
+                                   candidate=layer), layer, (True, "e4")),
+        ("full, below share", _elites(("e1", "kind", 0), ("e2", "brief", 0), ("e3", "kind", 0), ("e4", "layer", 0),
+                                      candidate=layer), layer, (True, "e2")),
+        ("elite already", _snapshot({"c"}, set(), programs=[kind], archive=["c"], archive_limit=4), kind,
+         (False, None)),
+    ]
+
+
+class TestElites:
+    def test_an_islands_first_program_becomes_its_elite(self):
+        candidate = _state("p0", "kind", parent_id=None, island=0)
+        assert archive_decision(snapshot=_elites(candidate=candidate), candidate=candidate, estimate=_estimate) == (
+            True, None,
+        )
+
+    def test_an_elite_the_archive_no_longer_accepts_is_replaced_first(self):
+        candidate = _state("p3", "kind", island=0)
+        snapshot = _elites(("e2", "brief", 0), ("e1", "rejected", 0), candidate=candidate)
+        assert archive_decision(snapshot=snapshot, candidate=candidate, estimate=_estimate) == (True, "e1")
+
+    def test_an_elite_that_left_its_island_is_replaced_first(self):
+        candidate = _state("p3", "brief", island=0)
+        snapshot = _elites(("e1", "kind", 0), ("e2", "kind", 0), candidate=candidate, outside={"e2"})
+        assert archive_decision(snapshot=snapshot, candidate=candidate, estimate=_estimate) == (True, "e2")
+
+    def test_an_island_at_its_share_replaces_its_weakest_elite_only_for_a_better_program(self):
+        placed = (("e1", "kind", 0), ("e2", "brief", 0))
+        better = _state("p3", "layer", island=0)
+        assert archive_decision(snapshot=_elites(*placed, candidate=better), candidate=better,
+                                estimate=_estimate) == (True, "e2")
+        worse = _state("p4", "zero", island=0)
+        assert archive_decision(snapshot=_elites(*placed, candidate=worse), candidate=worse,
+                                estimate=_estimate) == (False, None)
+
+    def test_an_island_never_takes_an_elite_slot_from_another_island_at_its_share(self):
+        placed = (("e1", "brief", 0), ("e2", "zero", 0), ("e3", "kind", 1), ("e4", "kind", 1))
+        candidate = _state("p5", "layer", island=1)
+        add, evict = archive_decision(snapshot=_elites(*placed, candidate=candidate), candidate=candidate,
+                                      estimate=_estimate)
+        assert add and evict in {"e3", "e4"}
+
+    def test_a_full_list_gives_a_slot_to_an_island_below_its_share(self):
+        placed = (("e1", "kind", 0), ("e2", "brief", 0), ("e3", "layer", 0), ("e4", "kind", 0))
+        candidate = _state("p5", "kind", island=1)
+        assert archive_decision(snapshot=_elites(*placed, candidate=candidate), candidate=candidate,
+                                estimate=_estimate) == (True, "e2")
+
+    def test_a_program_that_is_an_elite_already_changes_nothing(self):
+        candidate = _state("e1", "kind", island=0)
+        snapshot = _elites(("e1", "kind", 0), ("e2", "rejected", 0))
+        assert archive_decision(snapshot=snapshot, candidate=candidate, estimate=_estimate) == (False, None)
+
+    def test_a_failing_service_or_a_broken_snapshot_returns_a_valid_decision(self):
+        def failing(code):
+            raise ConnectionError("down")
+
+        candidate = _state("p3", "kind", island=0)
+        snapshot = _elites(("e1", "kind", 0), ("e2", "brief", 0), candidate=candidate)
+        decision = archive_decision(snapshot=snapshot, candidate=candidate, estimate=failing)
+        assert decision == (True, "e1") and _passes_openevolves_rules(snapshot, candidate, decision)
+        broken = SimpleNamespace(archive=frozenset(), programs={})
+        assert archive_decision(snapshot=broken, candidate=candidate, estimate=_estimate) == (False, None)
+
+    def test_every_decision_passes_openevolves_rules(self):
+        for name, snapshot, candidate, expected in _elite_cases():
+            decision = archive_decision(snapshot=snapshot, candidate=candidate, estimate=_estimate)
+            assert decision == expected, name
+            assert _passes_openevolves_rules(snapshot, candidate, decision), name
+        if importlib.util.find_spec("openevolve") is not None:
+            from openevolve.population import ArchiveDecision
+
+            for _, snapshot, candidate, _ in _elite_cases():
+                ArchiveDecision(*archive_decision(snapshot=snapshot, candidate=candidate, estimate=_estimate))
+
+
+def test_the_island_message_holds_the_paragraph_of_its_structure_and_of_no_other(study, tmp_path):
+    advised = {"caa": "Findings say: look at layer 2."}
+    paths = _write(study, tmp_path / "run", [_prompt("be brief"), _layer(1)], advised=advised)
+    config = yaml.safe_load(paths["config"].read_text(encoding="utf-8"))
+    prompt, caa = config["prompt"]["island_system_messages"]
+    assert advised["caa"] in caa and advised["caa"] not in prompt
+    assert caa.index(advised["caa"]) < caa.index("Reply with the complete program")
+    assert caa == system_message(study=study, structure="caa", goal=GOAL, advised=advised["caa"])
+
+
+def _passes_the_rules_of_a_move(snapshot, move):
+    program_id, target = move
+    if program_id not in snapshot.programs or not any(program_id in island for island in snapshot.islands):
+        return False
+    if isinstance(target, bool) or not isinstance(target, int) or not 0 <= target < len(snapshot.islands):
+        return False
+    return program_id not in snapshot.islands[target]
+
+
+def _migration_cases():
+    programs = [
+        _state("k0", "kind", island=0), _state("b0", "brief", island=0),
+        _state("b1", "brief", island=1), _state("c1", "kind", island=1, metadata={"migrant": True}),
+        _state("r2", "rejected", island=2), _state("z2", "zero", island=2),
+        _state("l3", "layer", island=3),
+    ]
+    return _snapshot({"k0", "b0"}, {"b1", "c1"}, {"r2", "z2"}, {"l3"}, programs=programs)
+
+
+class TestMigration:
+    def test_migration_is_never_due_with_one_island_per_structure(self):
+        snapshot = _snapshot(set(), set(), generations=[100, 100])
+        assert not migration_due(snapshot=snapshot, structures=["prompt", "caa"])
+
+    def test_migration_is_due_by_openevolves_interval(self):
+        structures = ["prompt", "prompt", "caa"]
+        before = _snapshot(set(), set(), set(), generations=[59, 12, 3], last_migration_generation=10,
+                           migration_interval=50)
+        at = _snapshot(set(), set(), set(), generations=[60, 12, 3], last_migration_generation=10,
+                       migration_interval=50)
+        assert not migration_due(snapshot=before, structures=structures)
+        assert migration_due(snapshot=at, structures=structures)
+
+    def test_each_island_sends_its_best_accepted_program_to_the_next_island_of_its_structure(self):
+        programs = [_state("a", "kind", island=0), _state("b", "brief", island=1), _state("c", "layer", island=2),
+                    _state("d", "kind", island=3)]
+        snapshot = _snapshot({"a"}, {"b"}, {"c"}, {"d"}, programs=programs)
+        moves = migration_moves(snapshot=snapshot, structures=["prompt", "prompt", "prompt", "caa"], estimate=_estimate)
+        assert moves == [("a", 1), ("b", 2), ("c", 0)]
+
+    def test_a_copy_and_a_rejected_program_are_not_sent(self):
+        moves = migration_moves(snapshot=_migration_cases(), structures=["prompt"] * 3 + ["caa"], estimate=_estimate)
+        assert moves == [("k0", 1), ("b1", 2)]
+
+    def test_an_island_without_an_accepted_program_sends_nothing(self):
+        programs = [_state("r", "rejected", island=0), _state("k", "kind", island=1)]
+        snapshot = _snapshot({"r"}, {"k"}, programs=programs)
+        assert migration_moves(snapshot=snapshot, structures=["prompt", "prompt"], estimate=_estimate) == [("k", 0)]
+
+    def test_every_move_passes_openevolves_rules(self):
+        snapshot = _migration_cases()
+        for structures in (["prompt"] * 4, ["prompt"] * 3 + ["caa"], ["prompt", "caa", "prompt", "caa"]):
+            moves = migration_moves(snapshot=snapshot, structures=structures, estimate=_estimate)
+            assert moves and all(_passes_the_rules_of_a_move(snapshot, move) for move in moves)
+            if importlib.util.find_spec("openevolve") is not None:
+                from openevolve.population import MigrationMove
+
+                [MigrationMove(program_id=program, target_island=island) for program, island in moves]
+
+    def test_a_failing_service_gives_no_move_and_no_error(self):
+        def failing(code):
+            raise ConnectionError("down")
+
+        assert migration_moves(snapshot=_migration_cases(), structures=["prompt"] * 4, estimate=failing) == []
+        assert migration_moves(snapshot=SimpleNamespace(), structures=["prompt"] * 2, estimate=_estimate) == []
+        assert not migration_due(snapshot=SimpleNamespace(), structures=["prompt", "prompt"])
+
+    def test_a_copy_is_admitted_only_when_its_candidate_is_new_on_the_island(self):
+        admitted = Admitted()
+        snapshot = _snapshot({"own"}, set(), programs=[_state("own", "kind", island=0)])
+        copy = _state("copy", "kind", parent_id="original", metadata={"migrant": True}, island=0)
+        assert not admit_program(snapshot=snapshot, candidate=copy, island=0, structures=["prompt", "prompt"],
+                                 admitted=admitted, estimate=_estimate)
+        other = _state("copy2", "brief", parent_id="original2", metadata={"migrant": True}, island=0)
+        assert admit_program(snapshot=snapshot, candidate=other, island=0, structures=["prompt", "prompt"],
+                             admitted=admitted, estimate=_estimate)
+
+    def test_the_elite_rule_treats_a_copy_as_a_program_of_its_island(self):
+        copy = _state("copy", "layer", metadata={"migrant": True}, island=1)
+        snapshot = _elites(("e1", "kind", 1), ("e2", "brief", 1), ("e3", "kind", 0), candidate=copy)
+        assert archive_decision(snapshot=snapshot, candidate=copy, estimate=_estimate) == (True, "e2")
+
+
+def test_the_run_files_carry_the_migration_interval(study, tmp_path):
+    paths = _write(study, tmp_path / "run", [_prompt("be brief"), _prompt("be kind")], migration_interval=7)
+    config = yaml.safe_load(paths["config"].read_text(encoding="utf-8"))
+    assert config["database"]["migration_interval"] == 7
+    default = yaml.safe_load(_write(study, tmp_path / "default", [_prompt("be brief")])["config"].read_text())
+    assert default["database"]["migration_interval"] == 50
+
+
+def test_the_run_files_give_every_island_an_elite_slot(study, tmp_path):
+    paths = _write(study, tmp_path / "run", [_prompt("be brief"), _layer(1)], elite_size=1)
+    config = yaml.safe_load(paths["config"].read_text(encoding="utf-8"))
+    assert config["database"]["archive_size"] == 2
 
 
 def test_latest_checkpoint(tmp_path):

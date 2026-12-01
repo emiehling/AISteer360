@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, ClassVar, Sequence
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.internals.data import ContrastivePairs, as_contrastive_pairs
@@ -104,6 +104,8 @@ class CASTArgs(BaseArgs):
         from_position: The absolute position from which steering starts (e.g., for single-pass
             logit scoring). Required (at least 0) when `token_scope` is `"from_position"`.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("behavior_data", "condition_data")
 
     # behavior
     behavior_vector: SteeringVector | None = None

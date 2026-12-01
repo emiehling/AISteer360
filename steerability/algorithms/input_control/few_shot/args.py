@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.input_control.common.selectors.base import BaseSelector
@@ -10,6 +10,8 @@ _SYSTEM_MODES = frozenset({"append", "prepend", "insert"})
 @dataclass
 class FewShotArgs(BaseArgs):
     """Arguments for few-shot input control."""
+
+    data_fields: ClassVar[tuple[str, ...]] = ("positive_example_pool", "negative_example_pool")
 
     selector: Any = field(
         default=None,

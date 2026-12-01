@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import ClassVar, Literal
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.internals.data import ContrastivePairs, LabeledExamples
@@ -9,6 +9,8 @@ from steerability.algorithms.core.internals.data import ContrastivePairs, Labele
 @dataclass
 class SASAArgs(BaseArgs):
     """Arguments for `SASA` (subspace-margin guided sampling)."""
+
+    data_fields: ClassVar[tuple[str, ...]] = ("gen_wv_data",)
 
     beta: float = field(
         default=500.0,

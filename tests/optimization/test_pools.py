@@ -128,3 +128,59 @@ def test_the_ledger_finds_another_study_that_used_the_held_out_items(store):
     rows = store.execute("SELECT COUNT(*) FROM held_out_uses WHERE study_id = ?", (first.id,)).fetchone()[0]
     assert rows == 1
     assert held_out_id(capability, first.pools[capability.id]) == held_out_id(capability, second.pools[capability.id])
+
+
+def _grouped(store):
+    groups = {f"bench-{index:05d}": f"group-{index // 3}" for index in range(30)}
+    return _benchmark(store, groups=groups), groups
+
+
+def test_excluded_items_and_their_groups_are_in_neither_pool(store):
+    benchmark, groups = _grouped(store)
+    split = split_items(benchmark, held_out=50, seed=0, exclude=["bench-00000", "bench-00100"])
+    removed = {"bench-00000", "bench-00001", "bench-00002", "bench-00100"}
+    assert not removed & (set(split.search) | set(split.held_out))
+    assert len(split.search) + len(split.held_out) == 200 - len(removed)
+
+
+def test_excluding_items_moves_no_other_item_between_the_pools(store):
+    benchmark, _ = _grouped(store)
+    plain = split_items(benchmark, held_out=50, seed=3)
+    removed = {"bench-00003", "bench-00004", "bench-00005", "bench-00150"}
+    excluded = split_items(benchmark, held_out=50, seed=3, exclude=["bench-00004", "bench-00150"])
+    assert excluded.search == tuple(item for item in plain.search if item not in removed)
+    assert excluded.held_out == tuple(item for item in plain.held_out if item not in removed)
+
+
+def test_an_excluded_id_that_is_no_item_raises(store):
+    with pytest.raises(ValueError, match="no items of the benchmark"):
+        split_items(_benchmark(store), held_out=50, seed=0, exclude=["bench-00001", "missing"])
+
+
+def _study_with_a_grouped_constraint(store):
+    from tests.optimization.helpers import benchmarks, two_level
+
+    groups = {"capability-00000": "pair", "capability-00001": "pair"}
+    capability = SyntheticBenchmark("capability", 3000, kind="capability", truth=_quiet,
+                                    base=two_level("capability", 3000), groups=groups)
+    _, behavior = benchmarks(_quiet)
+    return build_study(store, _quiet, capability=capability, behavior=behavior), capability
+
+
+def test_a_pool_item_in_the_group_of_a_fit_item_is_refused(store):
+    study, capability = _study_with_a_grouped_constraint(store)
+    split = study.pools[capability.id]
+    without = PoolSplit(tuple(item for item in split.search if item != "capability-00000"),
+                        tuple(item for item in split.held_out if item != "capability-00000"))
+    fitted = dataclasses.replace(study, pools={**study.pools, capability.id: without},
+                                 fit_item_ids={capability.id: {"capability-00000"}})
+    with pytest.raises(ValueError, match="share a group with a fit item"):
+        check_pools(fitted)
+
+
+def test_a_fit_item_that_is_not_in_the_benchmark_is_refused(store):
+    study = build_study(store, _quiet)
+    capability = study.constraints[0].benchmark
+    mistyped = dataclasses.replace(study, fit_item_ids={capability.id: {"capability-0001"}})
+    with pytest.raises(ValueError, match="no items of the benchmark"):
+        check_pools(mistyped)

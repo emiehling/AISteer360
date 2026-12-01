@@ -23,7 +23,6 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-import math
 import os
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from steerability.optimization.evaluation.service import EvaluationService
 from steerability.optimization.search._openevolve_controller import ADDRESS_ENV, KEY_ENV, latest_checkpoint
 from steerability.optimization.search.description import (
     candidate_document,
+    describe_advice,
     describe_axes,
     describe_structure,
     describe_task,
@@ -43,7 +43,12 @@ from steerability.optimization.search.description import (
     parse_document,
 )
 from steerability.optimization.search.engine import SearchEngine, select_structures
-from steerability.optimization.search.population import initial_population, trained_values
+from steerability.optimization.search.population import (
+    candidate_count,
+    initial_population,
+    open_structures,
+    trained_values,
+)
 from steerability.optimization.study import Candidate
 from steerability.utils.optional import require
 
@@ -161,21 +166,24 @@ def system_message(
     structure: str,
     goal: str,
     trained: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    advised: str = "",
 ) -> str:
     """The system message of an island that searches one structure.
 
     The message states the task and its goal (`describe_task`), the structure's controls and solved setting
     (`describe_structure`), and each of its proposer axes (`describe_axes`). Given `trained`, it then lists the
-    trained values as the only values of the structure's training entries (`describe_trained_values`). It ends with
-    the reply format and the structure's default candidate as an example reply. It describes no other structure,
-    since a model that is told about the other structures proposes them, and an island admits its own structure only.
-    It contains no benchmark item text.
+    trained values as the only values of the structure's training entries (`describe_trained_values`). Given
+    `advised`, the paragraph on what the findings say about the structure's settings (`describe_advice`) follows. It
+    ends with the reply format and the structure's default candidate as an example reply. It describes no other
+    structure, since a model that is told about the other structures proposes them, and an island admits its own
+    structure only. It contains no benchmark item text.
 
     Args:
         study: The study.
         structure: The island's structure.
         goal: What the behavior score measures (see `describe_task`).
         trained: The structure's `trained_values` when no new structural fit may run, or None.
+        advised: The paragraph of `describe_advice` for the structure, or an empty string.
 
     Returns:
         The message.
@@ -189,6 +197,8 @@ def system_message(
     paragraphs.append(f"Its settings, keyed by path, are:\n{axes}" if axes else "It has no settings to propose.")
     if trained is not None and trained:
         paragraphs.append(describe_trained_values(trained=trained))
+    if advised:
+        paragraphs.append(advised)
     paragraphs.append(
         f"Reply with the complete program. Keep the header line and the `{BLOCK_START}` and `{BLOCK_END}` lines "
         f"unchanged, and put exactly one JSON object between them, with the keys \"structure\" (always "
@@ -212,6 +222,8 @@ def write_run_files(
     elite_size: int,
     checkpoint_interval: int,
     trained: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]] | None = None,
+    advised: Mapping[str, str] | None = None,
+    migration_interval: int = 50,
 ) -> dict[str, Path]:
     """Write the programs, the island assignment, the evaluator, and the configuration of an OpenEvolve run.
 
@@ -221,9 +233,10 @@ def write_run_files(
     `templates/full_rewrite_user.txt`), and `config.yaml`. The configuration has one island per entry of `islands`
     with the island's own system message (`system_message`), full rewrites inside the enforced block, and a two-stage
     cascade with one evaluation at a time. The population keeps one program per level bin and island
-    (`feature_dimensions: ["level"]`), its elite archive has `elite_size` programs, and every program's artifacts
-    reach the prompts (`max_snapshot_artifacts: null`). The hint to simplify a long program is turned off
-    (`suggest_simplification_after_chars: null`).
+    (`feature_dimensions: ["level"]`), and every program's artifacts
+    reach the prompts (`max_snapshot_artifacts: null`). The elite archive has at least one program per island,
+    i.e., its size is the larger of `elite_size` and the number of islands. The hint to simplify a long program is
+    turned off (`suggest_simplification_after_chars: null`).
 
     Args:
         study: The study.
@@ -234,9 +247,12 @@ def write_run_files(
         iterations: The number of iterations.
         stage_timeout_seconds: OpenEvolve's timeout of each evaluation stage.
         level_bins: The number of level bins of an island's population.
-        elite_size: The size of OpenEvolve's elite archive (`database.archive_size`).
+        elite_size: The size of OpenEvolve's elite archive (`database.archive_size`), raised to the number of islands
+            when it is smaller.
         checkpoint_interval: The number of iterations between checkpoints.
         trained: The `trained_values` of each island's structure when no new structural fit may run, or None.
+        advised: The paragraph of `describe_advice` of each island's structure, or None.
+        migration_interval: The island generations between two migrations (`database.migration_interval`).
 
     Returns:
         Mapping with the paths of `"initial_program"`, each further island's program (`"island_<i>"`),
@@ -275,6 +291,7 @@ def write_run_files(
             structure=candidate.structure,
             goal=goal,
             trained=None if trained is None else trained.get(candidate.structure),
+            advised="" if advised is None else advised.get(candidate.structure, ""),
         )
         for candidate in islands
     ]
@@ -297,7 +314,8 @@ def write_run_files(
             "island_initial_programs": initial_programs,
             "feature_dimensions": ["level"],
             "feature_bins": {"level": int(level_bins)},
-            "archive_size": int(elite_size),
+            "archive_size": max(int(elite_size), len(islands)),
+            "migration_interval": int(migration_interval),
             "max_snapshot_artifacts": None,
         },
         "evaluator": {
@@ -313,18 +331,33 @@ def write_run_files(
 
 
 def require_openevolve() -> None:
-    """Check that OpenEvolve is installed and its `run_evolution` takes a `population_strategy`.
+    """Check that OpenEvolve is installed and has the hooks the engine uses.
+
+    The installed `run_evolution` must take a `population_strategy` and an `island_selector`, and its
+    `PopulationStrategy` must have the hooks `archive`, `migration_due`, and `migrate`.
 
     Raises:
         ModuleNotFoundError: If OpenEvolve is not installed (the message names the `optimize` extra).
-        RuntimeError: If the installed `run_evolution` has no `population_strategy` parameter.
+        RuntimeError: If the installed OpenEvolve lacks one of these parameters or hooks.
     """
     require("openevolve")
-    from openevolve.api import run_evolution
+    import dataclasses
 
-    if "population_strategy" not in inspect.signature(run_evolution).parameters:
+    from openevolve.api import run_evolution
+    from openevolve.population import PopulationStrategy
+
+    parameters = inspect.signature(run_evolution).parameters
+    missing = [name for name in ("population_strategy", "island_selector") if name not in parameters]
+    if missing:
         raise RuntimeError(
-            "The installed OpenEvolve's run_evolution has no population_strategy parameter; install OpenEvolve 0.4.1 "
+            f"The installed OpenEvolve's run_evolution has no {' or '.join(missing)} parameter; install OpenEvolve "
+            "0.4.1 or later (pip install \"steerability[optimize]\")."
+        )
+    hooks = {item.name for item in dataclasses.fields(PopulationStrategy)}
+    absent = [name for name in ("archive", "migration_due", "migrate") if name not in hooks]
+    if absent:
+        raise RuntimeError(
+            f"The installed OpenEvolve's PopulationStrategy has no {', '.join(absent)} hook; install OpenEvolve 0.4.1 "
             "or later (pip install \"steerability[optimize]\")."
         )
 
@@ -335,14 +368,20 @@ class OpenEvolveEngine(SearchEngine):
     Each island of the run searches one structure and begins from one member of the initial population
     (`initial_population`), which is drawn from the best results of the initial candidates and of every earlier
     phase. The island's system message states the goal and describes its structure only, and the island admits
-    accepted candidates of that structure only (each once), with no migration between islands. The population keeps
-    the best candidate per level bin, as the study spreads its finalists over levels. A final evaluation reply lists
+    accepted candidates of that structure only (each once). Programs migrate only between islands of one structure.
+    Every `migration_interval` generations, each island sends its best accepted program to the next island of its
+    structure, and the island of a structure with one island sends and receives nothing. The population keeps
+    the best candidate per level bin, as the study spreads its finalists over levels. Each island keeps its own share
+    of OpenEvolve's elite programs, from which its parents are drawn, and an elite that the archive no longer accepts
+    is replaced when the island next admits a program. A final evaluation reply lists
     the recent rejections of the candidate's structure and the programs that could not be evaluated, which reach the
     model through the artifacts of the programs it is shown.
 
-    A structure without proposer axes has one candidate, which is evaluated once and gets no island. A run directory
-    that contains an OpenEvolve checkpoint resumes from it with the island assignment of its `islands.json`. The
-    other run files are rewritten, and a changed `goal`, `llm`, or `iterations` takes effect.
+    A structure gets an island only while it has a candidate left to evaluate (`open_structures`), e.g., a structure
+    without proposer axes has one candidate, which is evaluated once and gets no island. An island whose structure has
+    no candidate left gets no further iteration, and the engine returns when no island has a candidate left. A run
+    directory that contains an OpenEvolve checkpoint resumes from it with the island assignment of its
+    `islands.json`. The other run files are rewritten, and a changed `goal`, `llm`, or `iterations` takes effect.
 
     Each evaluation operation has a deadline of 90% of `stage_timeout_seconds`, which stops a long evaluation before
     OpenEvolve's own timeout does. A training or merge of a structural control runs inside a stage and is not
@@ -362,8 +401,11 @@ class OpenEvolveEngine(SearchEngine):
         stage_timeout_seconds: OpenEvolve's timeout of each evaluation stage.
         rejection_digest: The largest number of recent rejections listed in a reply's artifacts.
         level_bins: The number of level bins of an island's population.
-        elite_size: The size of OpenEvolve's elite archive.
+        elite_size: The size of OpenEvolve's elite archive, raised to the number of islands when it is smaller. Each
+            island keeps at most `elite_size // islands` elites (at least one).
         checkpoint_interval: The number of iterations between OpenEvolve checkpoints.
+        migration_interval: The number of generations of an island (its completed iterations) between two
+            migrations among the islands of one structure. OpenEvolve's default is 50.
 
     Raises:
         ValueError: If `goal` is not a non-empty string, or a count is not a positive integer (a non-negative one for
@@ -387,6 +429,7 @@ class OpenEvolveEngine(SearchEngine):
         level_bins: int = 6,
         elite_size: int = 15,
         checkpoint_interval: int = 10,
+        migration_interval: int = 50,
     ) -> None:
         describe_task(goal=goal)
         counts = {
@@ -396,6 +439,7 @@ class OpenEvolveEngine(SearchEngine):
             "level_bins": level_bins,
             "elite_size": elite_size,
             "checkpoint_interval": checkpoint_interval,
+            "migration_interval": migration_interval,
             "rejection_digest": rejection_digest,
         }
         for key, value in counts.items():
@@ -416,6 +460,7 @@ class OpenEvolveEngine(SearchEngine):
         self.level_bins = level_bins
         self.elite_size = elite_size
         self.checkpoint_interval = checkpoint_interval
+        self.migration_interval = migration_interval
 
     def run(
         self,
@@ -428,20 +473,23 @@ class OpenEvolveEngine(SearchEngine):
         The steps are:
 
         1. OpenEvolve is required (`require_openevolve`).
-        2. The default candidate of each structure in scope without proposer axes is evaluated, and the structure
-           gets no island. Without a structure left, the run ends.
-        3. With a checkpoint under `<run_dir>/openevolve`, the islands of `<run_dir>/islands.json` are kept and the
-           initial population of this run is not used. Otherwise each island begins from a member of the initial
-           population, and every member is evaluated through the session first (most are recorded already, which
-           costs nothing). OpenEvolve's evaluation of its initial programs is then a lookup. The run ends when the
-           session is then exhausted.
-        4. A warning is logged for each structure in scope whose discrete proposer axes have fewer combinations than
+        2. With a checkpoint under `<run_dir>/openevolve`, the islands of `<run_dir>/islands.json` are kept. Each
+           structure in scope without an island there has the members of its initial population evaluated through
+           the session and gets no island. Without a checkpoint, the members of the initial population of every
+           structure in scope are evaluated (most are recorded already, which costs nothing), and a structure gets
+           islands, one per member, only if it still has a candidate to evaluate afterwards (`open_structures`).
+           OpenEvolve's evaluation of its initial programs is then a lookup. The run ends when the session is then
+           exhausted, or when no island's structure has a candidate left, in which case OpenEvolve is not launched
+           and no run file is written.
+        3. A warning is logged for each island's structure whose discrete proposer axes have fewer combinations than
            its share of the iterations, since a grid in an earlier phase covers it.
-        5. The run files are written, an `EvaluationService` serves the session, and the controller runs OpenEvolve in a
-           subprocess, which is terminated once the session is exhausted. When no new structural fit may run at this
-           point (`ArchiveView.fits_open`), each island's system message gives the trained values of its structure's
-           training entries as their only values. The service is stopped and its counters are logged, also when a step
-           raises an error.
+        4. The run files are written, an `EvaluationService` serves the session, and the controller runs OpenEvolve in a
+           subprocess. Each iteration goes to an island whose structure still has a candidate to evaluate, and the
+           subprocess is terminated once the session is exhausted or no island's structure has a candidate left. When
+           no new structural fit may run at this point (`ArchiveView.fits_open`), each island's system message gives
+           the trained values of its structure's training entries as their only values. With findings on the view,
+           each island's system message gives what they say about its structure's settings (`describe_advice`). The
+           service is stopped and its counters are logged, also when a step raises an error.
 
         Args:
             session: The started session of the run.
@@ -455,34 +503,34 @@ class OpenEvolveEngine(SearchEngine):
         """
         require_openevolve()
         study = session.study
-        in_scope: list[str] = []
-        fixed: list[Candidate] = []
-        for structure in select_structures(study=study, structures=self.structures):
-            if study.proposer_axes(structure=structure):
-                in_scope.append(structure)
-            else:
-                fixed.append(study.default_candidate(structure=structure))
-        self._evaluate(session=session, candidates=fixed)
-        if not in_scope or session.exhausted():
-            return
+        scope = select_structures(study=study, structures=self.structures)
         islands = self._resumed_islands(study=study)
-        if islands is None:
+        kept = set() if islands is None else {candidate.structure for candidate in islands}
+        fresh = [structure for structure in scope if structure not in kept]
+        population: dict[str, list[Candidate]] = {}
+        if fresh:
             population = initial_population(
                 study=study,
                 view=session.view(),
                 initial_candidates=initial_candidates,
                 per_structure=self.islands_per_structure,
-                structures=in_scope,
+                structures=fresh,
             )
-            islands = [candidate for structure in in_scope for candidate in population[structure]]
-            self._evaluate(session=session, candidates=islands)
-            if session.exhausted():
-                return
-        self._warn_small_structures(study=study, structures=in_scope, islands=len(islands))
+            self._evaluate(session=session, candidates=[item for structure in fresh for item in population[structure]])
+        if session.exhausted():
+            return
         view = session.view()
+        if islands is None:
+            still_open = set(open_structures(study=study, view=view, structures=scope))
+            islands = [item for structure in scope if structure in still_open for item in population[structure]]
+        searched = tuple(dict.fromkeys(candidate.structure for candidate in islands))
+        if not islands or not open_structures(study=study, view=view, structures=searched):
+            return
+        self._warn_small_structures(study=study, structures=searched, islands=len(islands))
         trained = None
         if not view.fits_open:
-            trained = {structure: trained_values(study=study, view=view, structure=structure) for structure in in_scope}
+            trained = {structure: trained_values(study=study, view=view, structure=structure) for structure in searched}
+        advised = {structure: describe_advice(study=study, view=view, structure=structure) for structure in searched}
         write_run_files(
             study=study,
             run_dir=self.run_dir,
@@ -495,8 +543,10 @@ class OpenEvolveEngine(SearchEngine):
             elite_size=self.elite_size,
             checkpoint_interval=self.checkpoint_interval,
             trained=trained,
+            advised=advised,
+            migration_interval=self.migration_interval,
         )
-        self._search(session=session)
+        self._search(session=session, structures=searched)
 
     def _evaluate(self, *, session: StudySession, candidates: Sequence[Candidate]) -> None:
         """Prepare the fits of candidates together and evaluate each through the session."""
@@ -548,11 +598,8 @@ class OpenEvolveEngine(SearchEngine):
     def _warn_small_structures(self, *, study: Study, structures: Sequence[str], islands: int) -> None:
         share = self.iterations / islands
         for structure in structures:
-            axes = study.proposer_axes(structure=structure).values()
-            if any(axis.continuous or axis.has_text for axis in axes):
-                continue
-            combinations = math.prod(axis.count for axis in axes)
-            if combinations < share:
+            combinations = candidate_count(study=study, structure=structure)
+            if combinations is not None and combinations < share:
                 logger.warning(
                     "Structure %r has %d combinations of its discrete settings, fewer than its share of %.0f "
                     "OpenEvolve iterations; GridProposer(study=study, structures=[%r]) in an earlier phase "
@@ -563,8 +610,12 @@ class OpenEvolveEngine(SearchEngine):
                     structure,
                 )
 
-    def _search(self, *, session: StudySession) -> None:
-        """Serve the session, run the controller until it ends or the session is exhausted, and stop the service."""
+    def _search(self, *, session: StudySession, structures: Sequence[str]) -> None:
+        """Serve the session, run the controller until it ends, and stop the service.
+
+        The controller is stopped when the session is exhausted or when no structure of an island has a candidate
+        left to evaluate (`open_structures`), checked every `POLL_SECONDS`.
+        """
         service = EvaluationService(
             session=session,
             proposer=self.name,
@@ -577,9 +628,15 @@ class OpenEvolveEngine(SearchEngine):
             address, authkey = service.start()
             environment = {**os.environ, ADDRESS_ENV: address, KEY_ENV: authkey.hex()}
             process = subprocess.Popen([sys.executable, "-m", CONTROLLER, str(self.run_dir)], env=environment)
+            stopped = False
             while process.poll() is None:
                 if session.exhausted():
                     logger.info("The session is exhausted; stopping OpenEvolve.")
+                    stopped = True
+                elif not open_structures(study=session.study, view=session.view(), structures=structures):
+                    logger.info("No structure of an island has a candidate left to evaluate; stopping OpenEvolve.")
+                    stopped = True
+                if stopped:
                     process.terminate()
                     try:
                         process.wait(timeout=TERMINATE_SECONDS)
@@ -588,7 +645,7 @@ class OpenEvolveEngine(SearchEngine):
                     break
                 time.sleep(POLL_SECONDS)
             process.wait()
-            if process.returncode != 0 and not session.exhausted():
+            if process.returncode != 0 and not stopped and not session.exhausted():
                 logger.warning("OpenEvolve exited with code %s.", process.returncode)
         finally:
             if process is not None and process.poll() is None:

@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from steerability.algorithms.core.identity import derive_seed
 from steerability.algorithms.core.product_fit import ProductFitTimeout
@@ -25,6 +25,8 @@ from steerability.optimization.evaluation.archive import Archive, ArchiveView
 from steerability.optimization.evaluation.evaluator import Partial, SteeringFailure, Stopped
 from steerability.optimization.evaluation.plan import make_plan
 from steerability.optimization.evaluation.result import Result, level_of
+from steerability.optimization.findings.channel import advice, fact_sources, resolve_facts
+from steerability.optimization.findings.record import record_advice
 from steerability.optimization.measurement import evidence
 from steerability.optimization.measurement.evidence import Batch
 from steerability.optimization.measurement.stats import floor_variance, guard_band, look_sizes
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from steerability.algorithms.core.store import Store
     from steerability.algorithms.core.sweeps import Steered
     from steerability.evaluation.items import Benchmark
+    from steerability.optimization.findings.contract import Advice, Finding
 
 logger = logging.getLogger(__name__)
 
@@ -107,11 +110,14 @@ class StudySession:
     evaluations (`EvaluationService` does once it has sent the reply of an evaluation), so the evaluation whose result
     completes a round returns before the re-scoring starts.
 
-    Limits belong to the session object, and a restarted process counts from zero again. The session counts the rows
-    that each measurement generated (`generations`) and the candidates it recorded (`recorded`). Fits are not
-    counted, and their own rollouts are bounded by `max_seconds` only. `max_candidates` and `max_generations` cap the
-    two counts, and `max_seconds` runs from `start`. An `allowance` adds limits of its own for the span of a block
-    (one phase of a search, for instance), and every active allowance applies. Once a limit is reached, `exhausted()`
+    Limits belong to the session object, and a restarted process counts from zero again. The session counts its
+    model calls (`generations`), i.e., the rows that each measurement generated and the completions that its fits
+    asked their sessions for, and the candidates it recorded (`recorded`). A fit whose control declares its
+    completions (`steer_rollouts`) is held back when they do not fit into what is left (`admit_fits`), and a fit
+    without a bound is counted after it ran. A trainer's own generations and a model a control loads by name are not
+    counted. `max_candidates` and `max_generations` cap the two counts, and `max_seconds` runs from `start`. An
+    `allowance` adds limits of its own for the span of a block (one phase of a search, for instance), and every active
+    allowance applies. Once a limit is reached, `exhausted()`
     is true and `screen` returns a rejected result with reason `budget`. A candidate stopped by a limit or a deadline
     is not recorded.
 
@@ -137,6 +143,9 @@ class StudySession:
         max_fit_seconds: The time each structural fit may take in a child process, or None to fit in this process.
         allow_infeasible: Whether to run a study that fails the feasibility check, i.e., one whose pools give it low
             power. It waives no check of the baseline.
+        findings: The findings of the run. Their facts are resolved at `start`, and the findings and facts are on
+            every view (`ArchiveView.findings`, `ArchiveView.facts`). No stage of an evaluation reads them, and they
+            are not part of the study's identity.
 
     Attributes:
         study: The study.
@@ -161,6 +170,7 @@ class StudySession:
         max_structural_fits: int | None = None,
         max_fit_seconds: float | None = None,
         allow_infeasible: bool = False,
+        findings: Sequence[Finding] = (),
     ) -> None:
         check_limit(name="max_candidates", value=max_candidates, count=True)
         check_limit(name="max_generations", value=max_generations, count=True)
@@ -190,6 +200,9 @@ class StudySession:
         self._open: tuple[str, ExitStack, Steered] | None = None
         self._held_out_counts: dict[str, int] = {}
         self._looks: dict[str, tuple[int, int, int]] = {}
+        self._findings = tuple(findings)
+        self._facts: dict[str, Any] = {}
+        self._reserved: dict[str, int] = {}
 
     def __enter__(self) -> StudySession:
         return self
@@ -205,28 +218,36 @@ class StudySession:
         1. `study.validate(store)`.
         2. `evidence.feasibility` before the baseline. Without a baseline it uses raw pool sizes and the floor
            variance, and a problem it reports does not depend on what the baseline shows.
-        3. The study is recorded and its baseline measured (`evidence.ensure_baseline`).
-        4. `evidence.feasibility` again, at the design variance and the usable pool sizes.
-        5. One line per constraint is logged with its design variance, baseline variance, floor, block sizes, looks,
+        3. With findings, their facts over every structure are resolved with one call of `factory.resolve_sources`,
+           and their advice at the default candidate of each structure is logged at INFO level. A finding that
+           raises an error stops the start before anything is measured, and a finding that declines changes nothing.
+        4. The study and the advice are recorded (`record_study`, `record_advice`), and the baseline is measured
+           (`evidence.ensure_baseline`).
+        5. `evidence.feasibility` again, at the design variance and the usable pool sizes.
+        6. One line per constraint is logged with its design variance, baseline variance, floor, block sizes, looks,
            band, and margin.
-        6. On a store that already contains the study, `round_index` is the highest recorded round and the count of
+        7. On a store that already contains the study, `round_index` is the highest recorded round and the count of
            candidates in it is the number of first result versions recorded with it, and a complete round is
            followed by the next (`advance`). Otherwise the batches of round 0 are recorded.
 
-        At steps 2 and 4, problems raise `StudyInfeasibleError`, unless `allow_infeasible` is True, in which case
+        At steps 2 and 5, problems raise `StudyInfeasibleError`, unless `allow_infeasible` is True, in which case
         they are logged as a warning.
 
         Raises:
             ValueError: If the study does not validate.
             StudyInfeasibleError: If the study is infeasible and `allow_infeasible` is False.
             StudyError: If the baseline cannot be used.
+            StoreIntegrityError: If a finding gives a statement that differs from the recorded one for the same
+                arguments and facts.
         """
         if self._started_at is not None:
             return
         study, store = self.study, self.store
         study.validate(store)
         self._check_feasibility("whatever its baseline shows")
+        advised = self._advise()
         record_study(store, study)
+        record_advice(store=store, study=study, advice=advised)
         evidence.ensure_baseline(study, self.factory, store)
         self._check_feasibility(
             "at its measured baseline",
@@ -242,6 +263,32 @@ class StudySession:
         self._round_count = self.archive.first_versions(self.round_index)
         self._started_at = time.monotonic()
         self.advance()
+
+    def _advise(self) -> list[Advice]:
+        """Resolve the facts of the findings and give their advice at the default candidate of every structure.
+
+        The facts of every structure are resolved with one call of `factory.resolve_sources` (`fact_sources`,
+        `resolve_facts`), and each piece of advice is logged at INFO level. Without findings nothing is resolved.
+
+        Returns:
+            The advice, structure by structure in the order of `study.space`.
+        """
+        if not self._findings:
+            return []
+        sources = [
+            source
+            for structure, template in self.study.space.items()
+            for source in fact_sources(structure=structure, template=template, findings=self._findings)
+        ]
+        self._facts = resolve_facts(sources=sources, factory=self.factory)
+        view = self.view()
+        found: list[Advice] = []
+        for structure in self.study.space:
+            default = self.study.default_candidate(structure=structure)
+            for item in advice(study=self.study, view=view, candidate=default):
+                logger.info("%s %s", structure, item.line())
+                found.append(item)
+        return found
 
     def _check_feasibility(self, where: str, note: str = "") -> None:
         problems = evidence.feasibility(self.study, self.store)
@@ -306,7 +353,11 @@ class StudySession:
 
     @property
     def generations(self) -> int:
-        """The number of rows this session generated, counted by `measure`."""
+        """The number of model calls of this session.
+
+        These are the rows its measurements generated (`measure`) and the completions its fits asked their sessions
+        for (`fit`, and the steer of a measured recipe).
+        """
         return self._generations
 
     @property
@@ -320,10 +371,11 @@ class StudySession:
         return len(self._structural_fits)
 
     def view(self) -> ArchiveView:
-        """The proposer's view of the archive, with whether a new structural fit may run now.
+        """The proposer's view of the archive, with whether a new structural fit may run now and the run's findings.
 
         A new structural fit may run (`ArchiveView.fits_open`) when `max_structural_fits` and the `structural_fits`
-        of every active allowance each leave room for one more.
+        of every active allowance each leave room for one more. The view gives the findings of the session and the
+        facts resolved at `start` (`ArchiveView.findings`, `ArchiveView.facts`).
 
         Returns:
             The view.
@@ -333,7 +385,7 @@ class StudySession:
             limit = allowance.structural_fits
             if limit is not None and self.structural_fits - allowance.structural_fits_at >= limit:
                 fits_open = False
-        return dataclasses.replace(self.archive.view(), fits_open=fits_open)
+        return dataclasses.replace(self.archive.view(), fits_open=fits_open, findings=self._findings, facts=self._facts)
 
     @contextmanager
     def allowance(
@@ -347,7 +399,7 @@ class StudySession:
         """Limit the session further for the span of a block.
 
         On entry the allowance notes `recorded`, `generations`, `structural_fits`, and the time. While the block runs,
-        `exhausted()` is also true once the block has recorded `candidates` candidates, generated `generations` rows,
+        `exhausted()` is also true once the block has recorded `candidates` candidates, made `generations` model calls,
         or run for `seconds`, and a running evaluation is stopped with `budget` once the generations or the seconds
         are spent. The candidate limit is checked between evaluations, as `max_candidates` is. The block may let
         through `structural_fits` new structural fits, and a candidate that needs more gets a `budget` result without
@@ -356,7 +408,8 @@ class StudySession:
 
         Args:
             candidates: The number of candidates the block may record, or None.
-            generations: The number of rows the block may generate, or None.
+            generations: The number of model calls the block may make (rows of measurements and completions of
+                fits), or None.
             seconds: The wall time the block may run, or None.
             structural_fits: The number of structural fits the block may let through, or None; 0 trains nothing.
 
@@ -413,11 +466,17 @@ class StudySession:
             raise Stopped("budget")
 
     def admit_fits(self, *, recipes: Sequence[Recipe]) -> None:
-        """Let through the structural fits that recipes need, within the limits on structural fits.
+        """Let through the fits that recipes need, within the limits on structural fits and on generations.
 
         The fit keys of `factory.pending_structural_fits(recipes=recipes)` that the session has not let through yet
-        are new. When the session's `max_structural_fits` or an active allowance's `structural_fits` does not cover
-        all of them, nothing is let through. Otherwise the new keys count as let through.
+        are new structural fits. When the session or an active allowance limits generations, the fits whose controls
+        declare their completions (`factory.pending_fit_rollouts`) and that are not reserved yet are new as well.
+        Nothing is let through when the session's `max_structural_fits` or an active allowance's `structural_fits`
+        does not cover the new structural fits, or when the generations so far, the completions reserved for fits that
+        have not run yet, and the new completions exceed `max_generations` or an active allowance's `generations`.
+        Otherwise the new structural fits count as let through, and the new completions are reserved until the
+        session's next fit or steer returns, when what the fits asked for is in `generations`. A fit that declares no
+        bound is let through while a limit leaves any room and is counted after it ran.
 
         Args:
             recipes: The recipes of one candidate (or one recipe).
@@ -426,16 +485,45 @@ class StudySession:
             Stopped: With reason `"budget"` when a limit does not cover the new fits.
         """
         new = set(self.factory.pending_structural_fits(recipes=recipes)) - self._structural_fits
-        if not new:
-            return
         total = self.structural_fits + len(new)
-        if self.max_structural_fits is not None and total > self.max_structural_fits:
+        if new and self.max_structural_fits is not None and total > self.max_structural_fits:
             raise Stopped("budget")
         for allowance in self._allowances:
             limit = allowance.structural_fits
-            if limit is not None and total - allowance.structural_fits_at > limit:
+            if new and limit is not None and total - allowance.structural_fits_at > limit:
                 raise Stopped("budget")
+        limited = self.max_generations is not None or any(
+            allowance.generations is not None for allowance in self._allowances
+        )
+        rollouts: dict[str, int] = {}
+        if limited:
+            pending = self.factory.pending_fit_rollouts(recipes=recipes)
+            rollouts = {key: bound for key, bound in pending.items() if key not in self._reserved}
+        need = sum(rollouts.values())
+        if need:
+            held = sum(self._reserved.values())
+            if self.max_generations is not None and self._generations + held + need > self.max_generations:
+                raise Stopped("budget")
+            for allowance in self._allowances:
+                limit = allowance.generations
+                if limit is not None and self._generations - allowance.generations_at + held + need > limit:
+                    raise Stopped("budget")
         self._structural_fits |= new
+        self._reserved.update(rollouts)
+
+    @contextmanager
+    def _fit_work(self) -> Iterator[None]:
+        """Add the completions that the factory's fits ask for inside the block to `generations`.
+
+        The reservations of `admit_fits` end with the block, also when it raises an error.
+        """
+        stats = getattr(self.factory, "stats", None)
+        before = getattr(stats, "fit_rollouts", 0)
+        try:
+            yield
+        finally:
+            self._generations += getattr(getattr(self.factory, "stats", None), "fit_rollouts", 0) - before
+            self._reserved.clear()
 
     def _steered(self, recipe: Recipe, *, limited: bool) -> Steered:
         if self._open is not None and self._open[0] == recipe.id:
@@ -445,7 +533,8 @@ class StudySession:
         self._close_steered()
         stack = ExitStack()
         try:
-            steered = stack.enter_context(self.factory.steered(recipe=recipe, fit_seconds=self.max_fit_seconds))
+            with self._fit_work():
+                steered = stack.enter_context(self.factory.steered(recipe=recipe, fit_seconds=self.max_fit_seconds))
         except Exception as error:
             stack.close()
             if isinstance(error, ProductFitTimeout):
@@ -499,24 +588,26 @@ class StudySession:
         """Run the fits of recipes with `factory.prepare`, closing the open steered pipeline first.
 
         Each structural fit is limited to `max_fit_seconds` in a child process when one can rebuild its entries. A
-        structural fit that ran past the limit earlier in this session is not run again.
+        structural fit that ran past the limit earlier in this session is not run again. The completions that the
+        fits ask their sessions for are added to `generations`, and the reservations of `admit_fits` end.
 
         Raises:
             ProductFitTimeout: If a structural fit runs past `max_fit_seconds`; the session remembers its fit key.
             RuntimeError: If a recipe needs a structural fit that ran past `max_fit_seconds` earlier in this session.
         """
-        self._close_steered()
-        failed = sorted(set(self.factory.pending_structural_fits(recipes=recipes)) & self._failed_fits)
-        if failed:
-            raise RuntimeError(
-                f"The structural fit {failed[0]} ran past max_fit_seconds ({self.max_fit_seconds:g}) earlier in this "
-                "session, and it is not run again.",
-            )
-        try:
-            self.factory.prepare(recipes=recipes, fit_seconds=self.max_fit_seconds)
-        except ProductFitTimeout as error:
-            self._failed_fits.add(error.fit_key)
-            raise
+        with self._fit_work():
+            self._close_steered()
+            failed = sorted(set(self.factory.pending_structural_fits(recipes=recipes)) & self._failed_fits)
+            if failed:
+                raise RuntimeError(
+                    f"The structural fit {failed[0]} ran past max_fit_seconds ({self.max_fit_seconds:g}) earlier in "
+                    "this session, and it is not run again.",
+                )
+            try:
+                self.factory.prepare(recipes=recipes, fit_seconds=self.max_fit_seconds)
+            except ProductFitTimeout as error:
+                self._failed_fits.add(error.fit_key)
+                raise
 
     def prepare(self, candidates: Sequence[Candidate]) -> None:
         """Run the fits of a batch of candidates before any of them generates.

@@ -21,10 +21,12 @@ from steerability.algorithms.input_control.system_prompt.control import SystemPr
 from steerability.algorithms.structural_control.wrappers.trl.sfttrainer.control import SFT
 from steerability.optimization import Candidate, optional, structures
 from steerability.optimization.evaluation.archive import Archive, ArchiveEntry, ArchiveView
+from steerability.optimization.findings import Statement
+from steerability.optimization.search.description import candidate_document, describe_advice
 from steerability.optimization.search.loop import SearchPhase, run_study
 from steerability.optimization.search.proposers import AgentProposer
-from steerability.optimization.search.proposers.agent import chat_model
-from tests.optimization.helpers import StubFactory, Truth, build_study, prompt_template
+from steerability.optimization.search.proposers.agent import FINDINGS_NOTE, TOOLS, chat_model
+from tests.optimization.helpers import FixedFinding, StubFactory, Truth, build_study, caa_template, prompt_template
 
 TEXTS = ("be brief", "be formal", "be kind", "be exact", "be polite", "be warm")
 GOAL = "The behavior score measures how formal the reply reads."
@@ -340,3 +342,99 @@ def test_a_second_process_on_the_same_run_directory_and_store_continues_from_the
     recorded = {entry.values["prompt.text"] for entry in Archive(study=_study(reopened), store=reopened).view()}
     assert recorded == {"be formal", "be exact", "be polite", "be warm"}
     assert len(list((tmp_path / "run" / "episodes").glob("*.json"))) == 2
+
+
+LAYERS = (1, 2, 4, 8, 16)
+NEAR = Statement(argument="layer_id", value=2.745, low=1.37, high=5.49, log=True)
+
+
+class _Needing(FixedFinding):
+    """A finding about CAA that needs a fact the view does not have."""
+
+    name = "needing"
+
+    def needs(self, *, method, arguments):
+        return {"size": ("not", "a", "source")}
+
+
+class _Recording(Scripted):
+    """A scripted model that also keeps the tools of each request."""
+
+    def __init__(self, *, replies):
+        super().__init__(replies=replies)
+        self.tools: list[list[str]] = []
+
+    def __call__(self, *, messages, tools):
+        self.tools.append([tool["function"]["name"] for tool in tools])
+        return super().__call__(messages=messages, tools=tools)
+
+
+def _layer_study(store):
+    return build_study(store=store, truth=_gain, space={"caa": caa_template(layer_id=Choice(values=LAYERS))})
+
+
+def _caa(layer_id):
+    return {"structure": "caa", "values": {"caa.layer_id": layer_id}}
+
+
+def _consulted(tmp_path, *calls, findings=(FixedFinding(NEAR),)):
+    study = _layer_study(Store.open(root=tmp_path / "store"))
+    model = _Recording(replies=[reply(*calls), reply(tool_call(name="propose", candidates=[_caa(2)]))])
+    view = ArchiveView(entries=(), findings=tuple(findings))
+    _agent(study, tmp_path, model).ask(view=view, n=4)
+    return study, view, model, model.tool_replies()
+
+
+def test_describe_returns_the_paragraph(tmp_path):
+    study, view, model, (described,) = _consulted(tmp_path, tool_call(name="describe", structure="caa"))
+    paragraph = describe_advice(study=study, view=view, structure="caa")
+    assert paragraph and paragraph in described
+    opening = model.requests[0][1]["content"]
+    assert candidate_document(candidate=Candidate(structure="caa", values={"caa.layer_id": 2})) in opening
+
+
+def test_consult_gives_where_the_candidates_value_lies(tmp_path):
+    *_, (consulted,) = _consulted(tmp_path, tool_call(name="consult", candidate=_caa(8)))
+    reply_of = json.loads(consulted)
+    (item,) = reply_of["advice"]
+    assert reply_of["missing"] == []
+    assert (item["path"], item["finding"], item["searched"], item["value"], item["where"]) == (
+        "caa.layer_id", "fixed/1", True, 8, "above",
+    )
+    assert (item["points_to"], item["range"], item["prefer"], item["values"]) == (2.745, [1.37, 5.49], 2, [2, 4])
+    assert item["reference"] == "https://example.org/fixed" and item["limits"] == "Synthetic."
+
+
+def test_consult_reports_a_missing_fact(tmp_path, monkeypatch):
+    from steerability.optimization.findings import channel
+
+    monkeypatch.setattr(channel, "source_digest", lambda source: "digest-of-" + "-".join(source))
+    *_, (consulted,) = _consulted(tmp_path, tool_call(name="consult", candidate=_caa(8)), findings=(_Needing(),))
+    assert json.loads(consulted) == {"advice": [], "missing": ["needing/1 on caa: size"]}
+
+
+def test_consult_refuses_an_invalid_candidate(tmp_path):
+    other = {"structure": "prompt", "values": {"prompt.text": "be formal"}}
+    *_, replies = _consulted(
+        tmp_path,
+        tool_call(name="consult", candidate=other),
+        {**tool_call(name="consult", candidate=_caa(3)), "id": "call-second"},
+        {**tool_call(name="consult", candidate="not a candidate"), "id": "call-third"},
+    )
+    assert "is not one of ['caa']" in replies[0]
+    assert replies[1].startswith("The candidate is invalid") and replies[2].startswith("The candidate is invalid")
+
+
+def test_consult_is_offered_only_with_findings(tmp_path):
+    names = [tool["function"]["name"] for tool in TOOLS]
+    study = _layer_study(Store.open(root=tmp_path / "store"))
+    plain = _Recording(replies=[reply(tool_call(name="consult", candidate=_caa(8))),
+                                reply(tool_call(name="propose", candidates=[_caa(2)]))])
+    _agent(study, tmp_path / "plain", plain).ask(view=ArchiveView(entries=()), n=4)
+    assert plain.tools[0] == names and len(names) == 5
+    assert FINDINGS_NOTE not in plain.requests[0][0]["content"]
+    assert plain.tool_replies(request=1)[0] == f"There is no tool 'consult'; the tools are {names}."
+    advised = _Recording(replies=[reply(tool_call(name="propose", candidates=[_caa(2)]))])
+    _agent(study, tmp_path / "advised", advised).ask(view=ArchiveView(entries=(), findings=(FixedFinding(NEAR),)), n=4)
+    assert advised.tools[0] == [*names, "consult"]
+    assert FINDINGS_NOTE in advised.requests[0][0]["content"]

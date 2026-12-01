@@ -3,9 +3,10 @@
 Such an engine needs the JSON form of a candidate (`candidate_document`, `parse_document`), a statement of the task
 and its goal (`describe_task`), a description of a structure and its axes (`describe_structure`, `describe_axes`),
 and, when no new training may run, the values its trainings have been trained with (`describe_trained_values`). The
-recent rejections of a structure are read from the archive's view (`rejection_digest`). The descriptions contain the
-study's structures, the ranges and help texts of their arguments, the goal its author wrote, candidate values, reason
-names, and search-pool aggregates, and no benchmark item text.
+recent rejections of a structure are read from the archive's view (`rejection_digest`), and what the run's findings
+say about a structure's settings is `describe_advice`. The descriptions contain the study's structures, the ranges and
+help texts of their arguments, the goal its author wrote, candidate values, reason names, search-pool aggregates, and
+the statements of findings with the numbers they were computed from, and no benchmark item text or dataset text.
 """
 from __future__ import annotations
 
@@ -18,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 
 from steerability.algorithms.core.recipe import Choice, Interval, Text
 from steerability.optimization.evaluation.result import compact, jsonable
+from steerability.optimization.findings.channel import advice
+from steerability.optimization.search.population import initial_population
 from steerability.optimization.study import Candidate
 
 if TYPE_CHECKING:
@@ -26,6 +29,11 @@ if TYPE_CHECKING:
     from steerability.optimization.study import Study
 
 VALUES_CHARS = 300  # the longest candidate values a line of the rejection digest shows
+
+ADVICE_HEADER = (
+    "Findings are published results about some settings. They say where to look first. The results in the "
+    "archive outrank them, and a candidate is judged by its evaluation alone."
+)
 
 
 def candidate_document(*, candidate: Candidate) -> str:
@@ -173,6 +181,29 @@ def describe_trained_values(*, trained: Mapping[str, Sequence[Mapping[str, Any]]
     return "\n".join(lines)
 
 
+def describe_advice(*, study: Study, view: ArchiveView, structure: str) -> str:
+    """One paragraph on what the findings say about a structure's settings, or an empty string.
+
+    The advice is taken at the structure's start candidate (the first member of `initial_population`), and the
+    paragraph is `ADVICE_HEADER` followed by one line per piece of advice about a searched path (`Advice.line`), in
+    the order of the advice. When two findings speak about one path, both lines are given. The lines contain the
+    paths, values of their ranges, the statements' numbers, and the findings' ids, references, and limits.
+
+    Args:
+        study: The study.
+        view: The view, whose `findings` and `facts` are read.
+        structure: A key of `study.space`.
+
+    Returns:
+        The paragraph, or an empty string without findings on the view or without advice about a searched path.
+    """
+    if not view.findings:
+        return ""
+    start = initial_population(study=study, view=view, structures=[structure])[structure][0]
+    lines = [f"- {item.line()}" for item in advice(study=study, view=view, candidate=start) if item.searched]
+    return "\n".join([ADVICE_HEADER, *lines]) if lines else ""
+
+
 def rejection_digest(*, view: ArchiveView, structure: str, limit: int) -> str:
     """The latest recorded rejections of a structure, newest first, one line each.
 
@@ -280,7 +311,9 @@ def _describe_axis(*, study: Study, structure: str, axis: Axis) -> list[str]:
 
 
 __all__ = [
+    "ADVICE_HEADER",
     "candidate_document",
+    "describe_advice",
     "describe_axes",
     "describe_structure",
     "describe_task",

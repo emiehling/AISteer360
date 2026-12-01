@@ -26,6 +26,8 @@ from steerability.algorithms.input_control.gepa.utils.reflective_meta_prompt imp
 
 logger = logging.getLogger(__name__)
 
+REFLECTION_ATTEMPTS = 4  # the sampling rounds of one reflective proposal, each one completion
+
 
 class GEPA(InputControl):
     """GEPA, reflective prompt optimization (single-system-prompt variant).
@@ -147,6 +149,33 @@ class GEPA(InputControl):
             return ModelAccess.FACTS
         return ModelAccess.ROLLOUTS
 
+    def steer_rollouts(self) -> int | None:
+        """The largest number of completions the optimization asks its session for, or 0 with a given `memory`.
+
+        The task rollouts are at most the larger of `budget` and the size of the Pareto set, since the seed instruction
+        is run on the Pareto set before the budget guards a run, and each rollout returns `n` completions of
+        `gen_kwargs`. A proposal follows a minibatch that is charged to the budget first, so there are at most
+        `(budget - pareto) // minibatch` proposals. Without a reflection model of its own, each proposal samples the
+        task model through the session up to `REFLECTION_ATTEMPTS` times, one completion each. A reflection model of
+        its own generates outside the session and is not counted.
+
+        Returns:
+            The bound.
+        """
+        if self.args.memory is not None:
+            return 0
+        from steerability.algorithms.core.execution.params import GenerationParams
+
+        train = len(self.train_set)
+        pareto = min(self.pareto_set_size, train)
+        feedback = train - pareto if train > pareto else train
+        minibatch = min(self.minibatch_size, feedback)
+        task = max(self.budget, pareto)
+        proposals = (self.budget - pareto) // minibatch if self.budget > pareto and minibatch > 0 else 0
+        on_task_model = self.reflection_lm is None and self.reflection_lm_name_or_path is None
+        returned = GenerationParams.from_gen_kwargs(**dict(self.gen_kwargs or {})).n or 1
+        return task * returned + (proposals * REFLECTION_ATTEMPTS if on_task_model else 0)
+
     def steer(
         self,
         model=None,
@@ -175,6 +204,7 @@ class GEPA(InputControl):
                 "temperature": 1.0,
                 "top_p": 0.95,
             },
+            max_attempts=REFLECTION_ATTEMPTS,
         )
 
         d_feedback, d_pareto = self._split_dataset(rng)

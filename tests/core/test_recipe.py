@@ -231,6 +231,25 @@ class TestSharedAxes:
         with pytest.raises(RecipeError, match="differing positions"):
             template.bind({"caa.multiplier": 2.0, "caa.layer_id": 0})
 
+    def test_member_values_follow_an_assignment(self):
+        template = self._template()
+        assert template.member_values({"caa.multiplier": 15.0, "caa.layer_id": 3}) == {
+            "caa.multiplier": 15.0, "caa.layer_id": 3,
+        }
+        assert template.member_values({"@strength": 2}) == {"caa.multiplier": 15.0, "caa.layer_id": 3}
+        continuous = Template((entry(
+            CAA, data=PAIRS, multiplier=Interval(0.0, 2.0, axis="a"), layer_id=Interval(0, 4, integer=True, axis="a"),
+        ),))
+        assert continuous.member_values({"@a": 0.5}) == {"caa.multiplier": 1.0, "caa.layer_id": 2}
+        with pytest.raises(RecipeError, match="no shared axis"):
+            template.member_values({"@missing": 0})
+        with pytest.raises(RecipeError, match="position index or a fraction"):
+            template.member_values({"@strength": "two"})
+        with pytest.raises(RecipeError, match="bound both directly and through axis"):
+            template.member_values({"@strength": 1, "caa.layer_id": 2})
+        with pytest.raises(RecipeError, match=r"caa\.data"):
+            template.member_values({"caa.data": PAIRS})
+
     def test_choices_on_one_axis_must_have_equal_lengths(self):
         with pytest.raises(RecipeError, match="differing numbers"):
             Template((entry(CAA, data=PAIRS, multiplier=Choice((1.0, 2.0), ordered=True, axis="a"),

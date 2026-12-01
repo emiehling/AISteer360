@@ -300,6 +300,49 @@ class TRLMixin:
         kwargs["target_modules"] = lora_target_pattern(kwargs.get("target_modules"), model)
         return LoraConfig(**kwargs)
 
+    def adapter_shapes(self, model: nn.Module) -> dict[str, Any]:
+        """The weight matrices that this configuration's LoRA adapter changes on `model`.
+
+        The adapter's configuration is built as a training builds it (`_peft_config`), and PEFT injects it into
+        `model` (`get_peft_model`), which decides the adapted modules. Each adapted layer whose base layer is an
+        `nn.Linear` or a transformers `Conv1D` contributes its `(out_features, in_features)`, and any other adapted
+        layer is counted. The adapter is then removed (`unload()`), and the parameters' `requires_grad` flags are
+        restored, so the model's modules are as they were.
+
+        Args:
+            model: The base model.
+
+        Returns:
+            `{"matrices": [[m, n, count], ...], "other": k}`, with the matrices sorted, or
+            `{"matrices": [], "other": 0}` without a LoRA configuration.
+        """
+        config = self._peft_config(model)
+        if config is None:
+            return {"matrices": [], "other": 0}
+        from peft import get_peft_model
+        from peft.tuners.lora import LoraLayer
+        from transformers.pytorch_utils import Conv1D
+
+        flags = {name: parameter.requires_grad for name, parameter in model.named_parameters()}
+        counts: dict[tuple[int, int], int] = {}
+        other = 0
+        adapted = get_peft_model(model, config)
+        try:
+            for module in adapted.modules():
+                if not isinstance(module, LoraLayer):
+                    continue
+                if isinstance(module.get_base_layer(), (nn.Linear, Conv1D)):
+                    shape = (int(module.out_features), int(module.in_features))
+                    counts[shape] = counts.get(shape, 0) + 1
+                else:
+                    other += 1
+        finally:
+            adapted.unload()
+            for name, parameter in model.named_parameters():
+                if name in flags:
+                    parameter.requires_grad_(flags[name])
+        return {"matrices": [[m, n, count] for (m, n), count in sorted(counts.items())], "other": other}
+
     def _post_train_freeze(self, model: PreTrainedModel) -> PreTrainedModel:
         """Put `model` in eval mode, freeze its parameters, and return it.
 

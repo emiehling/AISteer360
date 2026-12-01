@@ -33,7 +33,9 @@ from steerability.algorithms.core.fits import (
     fit_key,
     product_weights,
     record_control_fits,
+    resolve_source,
     resolved_id,
+    source_digest,
     stores_a_fit,
     weights_context,
 )
@@ -129,6 +131,8 @@ class FactoryStats:
         engine_releases_for_fits: Times the pool released its engines so a fit could run on a
             staged in-process model.
         setup_seconds: Total time spent building and steering pipelines.
+        fit_rollouts: Completions that steer steps asked their sessions for in this process
+            (`SteeringPipeline.fit_rollouts`). A structural fit in a child process is not counted.
     """
 
     pipelines: int = 0
@@ -139,6 +143,7 @@ class FactoryStats:
     engine_boots: int = 0
     engine_releases_for_fits: int = 0
     setup_seconds: float = 0.0
+    fit_rollouts: int = 0
 
 
 def _artifact_key(artifacts: Sequence[Artifact]) -> tuple:
@@ -409,6 +414,41 @@ class PipelineFactory:
                     pending.add(key)
         return frozenset(pending)
 
+    def pending_fit_rollouts(self, *, recipes: Iterable[Recipe]) -> dict[str, int]:
+        """The completions that the pending fits of recipes declare, by fit. No model is loaded.
+
+        Each enabled control whose `steer_rollouts()` is above 0 contributes its bound when the recipe's fit cache
+        does not contain every digest of its fits (`control_fit_digests`), under the fit key of its first digest, so
+        a fit that two recipes share is listed once. A control without a fit identity fits at every steer, and it is
+        listed under the recipe's id and its position. A control that declares None or 0 is not listed.
+
+        Args:
+            recipes: The recipes.
+
+        Returns:
+            Mapping from fit key to the completions its fit declares.
+        """
+        pending: dict[str, int] = {}
+        for recipe in dict.fromkeys(recipes):
+            cache = self._cache(recipe=recipe)
+            for index, control in enumerate(recipe.instantiate()):
+                if not getattr(control, "enabled", True):
+                    continue
+                bound = control.steer_rollouts()
+                if not bound:
+                    continue
+                digests = control_fit_digests(control=control)
+                if not digests:
+                    pending[f"{recipe.id}:{index}"] = int(bound)
+                elif not all(cache.has(digest=digest) for digest in digests):
+                    pending.setdefault(cache.key(digest=digests[0]), int(bound))
+        return pending
+
+    def _take_rollouts(self, *, pipeline: SteeringPipeline) -> None:
+        """Add a pipeline's count of fit rollouts to `stats.fit_rollouts` and set the pipeline's count to 0."""
+        self.stats.fit_rollouts += pipeline.fit_rollouts
+        pipeline.fit_rollouts = 0
+
     def _fit_products(self, *, recipe: Recipe, cache: FitCache, fit_seconds: float | None) -> None:
         """Fit the products of a recipe's structural controls that the cache does not contain, alone.
 
@@ -508,6 +548,7 @@ class PipelineFactory:
                 else:
                     pipeline.steer()
         finally:
+            self._take_rollouts(pipeline=pipeline)
             for item in prefix:
                 try:
                     item.cleanup()
@@ -560,7 +601,10 @@ class PipelineFactory:
                 report = pipeline.check()
                 if report.plan.stages and self.pool.has_engine():
                     self.pool.release_all(for_fits=True)
-                pipeline.steer()
+                try:
+                    pipeline.steer()
+                finally:
+                    self._take_rollouts(pipeline=pipeline)
             if cache.product_count != products:
                 raise RuntimeError(
                     f"A structural product of recipe {recipe.id} was fitted while the recipe's own pipeline "
@@ -628,7 +672,8 @@ class PipelineFactory:
         fit left under the cache are then skipped, as are recipes whose fits are not stored (a
         control without a fit identity), since their fits run again at every steer. When a plan has
         a step on a staged in-process model, the pool's engines are released once and every such
-        recipe fits its staged steps (`SteeringPipeline.fit_staged`). Every planned recipe that
+        recipe fits its staged steps (`SteeringPipeline.fit_staged`), which stores the fits of the
+        controls that ran on the stage. Every planned recipe that
         still has a fit when its turn comes is then steered once through `steered`, with its staged
         fits served from the cache, so an engine boots once and stays up and recipes that share a
         fit are steered once between them. Call this once per batch, before generation.
@@ -655,16 +700,56 @@ class PipelineFactory:
                 pipeline, _ = self._pipeline(controls=controls)
                 try:
                     with fit_cache_scope(cache):
-                        pipeline.fit_staged()
-                    staged_pending = [control for control in pending if control in pipeline._enabled_controls()]
-                    record_control_fits(staged_pending, cache)
+                        staged_controls = pipeline.fit_staged()
+                    record_control_fits(
+                        [control for control in pending if any(control is item for item in staged_controls)], cache,
+                    )
                 finally:
+                    self._take_rollouts(pipeline=pipeline)
                     pipeline.release_backends()
         for recipe, _ in planned:
             if self._fit_plan(recipe=recipe) is None:
                 continue
             with self.steered(recipe=recipe, fit_seconds=fit_seconds):
                 pass
+
+    def resolve_sources(self, *, sources: Sequence[Any]) -> list[Any]:
+        """The value of each fit source on the unsteered base model, through the fit cache.
+
+        The cache is the one of a recipe without structural entries (weights context `"base"`). When every source has
+        a stored value, the values are returned without a model and no engine is released. Otherwise the pool's
+        engines are released, the base model is loaded (or the resident shared base model is used, and the
+        protocol's observed facts are recorded as for a recipe), every source is resolved in the order given, and the
+        model is dropped, also when a source raises an error. No recipe is ever steered on the model a source ran on.
+        A source receives no session, so a source that needs one is not supported, and a source must leave the
+        model's modules as it found them, since the next source uses the same model. Without a store the cache lives
+        for one call, and every call resolves again.
+
+        Args:
+            sources: The fit sources.
+
+        Returns:
+            The value of each source, in the order given.
+
+        Raises:
+            TypeError: If a source has no fit identity (`source_digest`).
+        """
+        cache = FitCache(self.protocol, "base", self.store)
+        digests = [source_digest(source) for source in sources]
+        try:
+            with fit_cache_scope(cache):
+                if all(cache.has(digest) for digest in digests):
+                    return [resolve_source(source, None, None) for source in sources]
+                if self.pool.has_engine():
+                    self.pool.release_all(for_fits=True)
+                try:
+                    self._ensure_base_model()
+                    return [resolve_source(source, self._base_model, self._base_tokenizer) for source in sources]
+                finally:
+                    self._drop_shared_base()
+        finally:
+            self.stats.fits_run += cache.stored_count
+            self.stats.fits_reused += cache.hit_count
 
     def _fit_plan(self, *, recipe: Recipe) -> Any:
         """The steer plan of a recipe that still has a fit to run and store under its cache, or None."""

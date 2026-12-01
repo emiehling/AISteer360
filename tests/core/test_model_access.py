@@ -174,6 +174,22 @@ class TestScopedSessionDenials:
         scoped.capture([], [0], "last_token")
         assert inner.calls == ["generate", "score", "capture"]
 
+    def test_a_scoped_session_counts_the_completions_it_is_asked_for(self):
+        from steerability.algorithms.core.execution.params import GenerationParams
+
+        scoped = ScopedSession(_SessionProbe(), "MyControl", ModelAccess.CAPTURE)
+        scoped.generate([object()] * 3, GenerationParams(n=2))
+        assert scoped.completions == 6
+        scoped.generate([object()] * 2, GenerationParams())
+        assert scoped.completions == 8
+        scoped.score([object()] * 4, GenerationParams())
+        scoped.capture([object()] * 4, [0], "last_token")
+        assert scoped.completions == 8
+        refused = ScopedSession(_SessionProbe(), "MyControl", ModelAccess.FACTS)
+        with pytest.raises(UnsupportedOperationError):
+            refused.generate([object()] * 3, GenerationParams())
+        assert refused.completions == 0
+
     def test_no_model_attribute_at_any_rung(self):
         scoped = ScopedSession(_SessionProbe(), "MyControl", ModelAccess.MODULE)
         with pytest.raises(AttributeError):

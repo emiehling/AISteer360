@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from peft import PeftType, TaskType
 
@@ -21,6 +21,8 @@ class TRLArgs(BaseArgs):
     is saved. When neither is set, `steer()` saves to a temporary directory created on the first
     `steer()` of the control.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("train_dataset", "eval_dataset")
 
     # when the pipeline has no base model of its own, the structural control can load these.
     base_model_name_or_path: str | None = None

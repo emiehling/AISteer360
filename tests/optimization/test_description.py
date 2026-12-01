@@ -5,15 +5,21 @@ pytest.importorskip("inspect_ai")
 
 from steerability.algorithms.core.recipe import Choice
 from steerability.algorithms.core.store import Store
+from steerability.optimization.evaluation.archive import ArchiveView
+from steerability.optimization.evaluation.session import StudySession
+from steerability.optimization.findings import Statement
+from steerability.optimization.findings.record import load_advice
 from steerability.optimization.search.description import (
+    ADVICE_HEADER,
     candidate_document,
+    describe_advice,
     describe_axes,
     describe_structure,
     describe_task,
     parse_document,
 )
 from steerability.optimization.study import Candidate
-from tests.optimization.helpers import Truth, build_study, caa_template, prompt_template
+from tests.optimization.helpers import FixedFinding, StubFactory, Truth, build_study, caa_template, prompt_template
 
 GOAL = "The behavior score measures how formal the reply reads."
 
@@ -92,3 +98,27 @@ def test_the_descriptions_contain_no_item_text(study):
         texts.append(describe_axes(study=study, structure=structure))
     for benchmark in study.benchmarks:
         assert not any(item_id in text for item_id in benchmark.item_ids() for text in texts)
+
+
+NEAR = Statement(argument="layer_id", value=1.5, low=1.0, high=2.0, log=True, numbers={"bits": 40_000.0},
+                 because="The data is {bits:,.0f} bits.")
+
+
+def test_the_paragraph_equals_the_one_rebuilt_from_the_record(tmp_path):
+    store = Store.open(root=tmp_path / "store")
+    space = {"prompt": prompt_template(), "caa": caa_template(layer_id=Choice(values=(1, 2)))}
+    study = build_study(store=store, truth=_quiet, space=space)
+    session = StudySession(study=study, store=store, factory=StubFactory(protocol=study.protocol),
+                           findings=[FixedFinding(NEAR)])
+    session.start()
+    (recorded,) = load_advice(store=store, study=study)
+    paragraph = describe_advice(study=study, view=session.view(), structure="caa")
+    assert paragraph == f"{ADVICE_HEADER}\n- {recorded.line()}"
+    assert "The data is 40,000 bits." in paragraph and "https://example.org/fixed" in paragraph
+
+
+def test_a_structure_without_advice_has_no_paragraph(study):
+    view = ArchiveView(entries=(), findings=(FixedFinding(NEAR),))
+    assert describe_advice(study=study, view=view, structure="prompt") == ""
+    assert describe_advice(study=study, view=ArchiveView(entries=()), structure="caa") == ""
+    assert describe_advice(study=study, view=view, structure="caa").startswith(ADVICE_HEADER)

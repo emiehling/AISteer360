@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.internals.probes import ProbeSet, ProbeSetFit
@@ -23,6 +24,8 @@ class RoutedDecodingArgs(BaseArgs):
         allow_model_mismatch: When True, a fitted `ProbeSet` whose recorded model fingerprints
             differ from the pipeline's model is accepted at `steer()` time instead of raising.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("probes",)
 
     probes: ProbeSet | ProbeSetFit | None = None
     rules: Router | None = None

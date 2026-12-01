@@ -4,19 +4,22 @@ A slot is one position of a pipeline with its alternatives. `optional` makes a c
 `one_of` makes several controls exclusive. The call `structures(optional(prompt), optional(caa))` gives the
 structures `prompt`, `caa`, and `prompt+caa`. The result is the mapping from structure name to `Template` that
 `Study.space` takes, and nothing downstream depends on how it was built. `check_space` gives the structures of a
-space that a protocol's backend cannot run, so that a study can be built from the others.
+space that a protocol's backend cannot run, so that a study can be built from the others, and `advise_space` gives
+what published findings say about the ranges of a space.
 """
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from steerability.algorithms.core.recipe import Entry, Point, RecipeError, Template
 
 if TYPE_CHECKING:
     from steerability.algorithms.core.protocol import Protocol
+    from steerability.algorithms.core.sweeps import PipelineFactory
+    from steerability.optimization.findings.contract import Advice, Finding
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -170,14 +173,62 @@ def check_space(
 
     problems: dict[str, tuple[str, ...]] = {}
     for name, template in space.items():
-        assignment = {}
-        for axis in template.axes().values():
-            assignment.update(axis.default())
-        recipe = template.bind(assignment).recipe()
+        recipe = template.bind(_default_assignment(template=template)).recipe()
         messages = preflight([(name, Point(recipe, {}))], protocol)
         if messages:
             problems[name] = tuple(messages)
     return problems
+
+
+def advise_space(
+    *,
+    space: Mapping[str, Template],
+    findings: Sequence[Finding],
+    factory: PipelineFactory,
+) -> list[Advice]:
+    """What the findings say about a space, with every range at its default position.
+
+    Each template is bound with every axis at its default position (`Axis.default`), as `check_space` binds it. The
+    facts that the findings need over all structures are resolved with one call of `factory.resolve_sources`, which
+    loads the base model at most once, and stored values are read without a model. A statement can depend on the
+    entry's other arguments, and each piece of advice gives the values of the entry's other ranges it was asked at
+    (`Advice.at`). The space, the factory's protocol, and every study id are left unchanged.
+
+    Args:
+        space: Mapping from structure name to template, e.g., the result of `structures`.
+        findings: The findings.
+        factory: The factory whose protocol gives the base model and whose store keeps the facts.
+
+    Returns:
+        The advice of each structure, in the order of `space` (see `advise_template`).
+
+    Raises:
+        RecipeError: If a template does not bind at its default positions.
+    """
+    from steerability.optimization.findings.channel import advise_template, resolve_facts, sources_at
+
+    assignments = {name: _default_assignment(template=template) for name, template in space.items()}
+    sources = [
+        source
+        for name, template in space.items()
+        for source in sources_at(structure=name, template=template, assignment=assignments[name], findings=findings)
+    ]
+    facts = resolve_facts(sources=sources, factory=factory)
+    return [
+        item
+        for name, template in space.items()
+        for item in advise_template(
+            structure=name, template=template, assignment=assignments[name], findings=findings, facts=facts,
+        )
+    ]
+
+
+def _default_assignment(*, template: Template) -> dict[str, Any]:
+    """Every axis of a template at its default position, by member path."""
+    assignment: dict[str, Any] = {}
+    for axis in template.axes().values():
+        assignment.update(axis.default())
+    return assignment
 
 
 def _check_names(*, entries: list[Entry]) -> None:
@@ -197,4 +248,4 @@ def _check_names(*, entries: list[Entry]) -> None:
         raise RecipeError(f"Entries resolve to the same name(s) {repeated}; give each entry a distinct name=.")
 
 
-__all__ = ["Slot", "check_space", "one_of", "optional", "structures"]
+__all__ = ["Slot", "advise_space", "check_space", "one_of", "optional", "structures"]

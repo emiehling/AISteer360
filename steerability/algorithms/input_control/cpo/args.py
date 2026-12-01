@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 
@@ -10,6 +10,8 @@ from steerability.algorithms.core.base_args import BaseArgs
 @dataclass
 class CPOArgs(BaseArgs):
     """Arguments for CPO, causal prompt optimization (Chen et al. 2026)."""
+
+    data_fields: ClassVar[tuple[str, ...]] = ("train_dataset", "offline_data")
 
     seed_prompt: str = field(
         default="",

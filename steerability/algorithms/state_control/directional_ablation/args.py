@@ -1,5 +1,6 @@
 """Directional Ablation argument validation."""
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.internals.data import ContrastivePairs, as_contrastive_pairs
@@ -44,6 +45,8 @@ class DirectionalAblationArgs(BaseArgs):
             False. Ablation does not increase the norm, and the wrapper therefore has no effect up
             to rounding.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("data",)
 
     # direction source (provide exactly one)
     steering_vector: SteeringVector | None = None

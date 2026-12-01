@@ -10,7 +10,14 @@ archive's estimates:
   structure (`islands.json`), and its candidate is new on the island (`admit_program`).
 - `replace_cell` replaces an incumbent that the archive has not accepted, or one whose fitness is lower than the
   candidate's.
-- `migration_due` is always false, since neighboring islands can search different structures.
+- `archive` keeps each island's best accepted programs as OpenEvolve's elites, at most a share of the elite list per
+  island, and replaces an elite that the archive no longer accepts first (`archive_decision`).
+- `migration_due` follows OpenEvolve's interval in island generations, and only when a structure has two or more
+  islands (`migration_due`). `migrate` sends each island's best accepted program that is not a migrant copy to the
+  next island of its structure, so programs migrate only between islands of one structure (`migration_moves`).
+
+An island selector places each iteration on an island whose structure still has a candidate to evaluate, as the
+service's `open` operation reports (`choose_island`).
 """
 from __future__ import annotations
 
@@ -19,7 +26,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -124,6 +131,12 @@ def admit_program(
     return True
 
 
+def _standing(estimate: Estimate, code: str) -> tuple[bool, float]:
+    """Whether the archive accepts a program's candidate, and its fitness, from the archive's latest result."""
+    reply = _safe(estimate, code)
+    return bool(reply.get("accepted")), float(reply.get("fitness", 0.0))
+
+
 def replace_program(candidate: Any, incumbent: Any, estimate: Estimate) -> bool:
     """Whether a program replaces a cell's incumbent: when the incumbent is not accepted or has a lower fitness.
 
@@ -135,11 +148,229 @@ def replace_program(candidate: Any, incumbent: Any, estimate: Estimate) -> bool:
     Returns:
         The decision.
     """
-    incumbent_reply = _safe(estimate, incumbent.code)
-    if not incumbent_reply.get("accepted"):
+    incumbent_accepted, incumbent_fitness = _standing(estimate, incumbent.code)
+    if not incumbent_accepted:
         return True
-    candidate_reply = _safe(estimate, candidate.code)
-    return float(candidate_reply.get("fitness", 0.0)) > float(incumbent_reply.get("fitness", 0.0))
+    return _standing(estimate, candidate.code)[1] > incumbent_fitness
+
+
+def archive_decision(*, snapshot: Any, candidate: Any, estimate: Estimate) -> tuple[bool, str | None]:
+    """Whether a program joins OpenEvolve's elite list, and the elite it replaces.
+
+    Each island keeps its best accepted programs as elites, at most `max(1, archive_limit // islands)` of them (its
+    share). The elites of an island are the programs of the list whose `metadata["island"]` is that island. With the
+    candidate's island and its elites, the cases are, in order:
+
+    1. The candidate is an elite already: `(False, None)`.
+    2. An elite of the island is stale, i.e., the archive does not accept it or it is no longer in the island (it
+       lost its cell): `(True, <the stale elite with the lowest id>)`.
+    3. The island has fewer elites than its share: `(True, None)` when the list has room. When the list is full, the
+       elite with the lowest fitness of the island with the most elites (on a tie, the island whose elites include the
+       lowest program id) is replaced, and without an elite of another island the decision is `(False, None)`.
+    4. The island is at its share: its elite with the lowest fitness is replaced when the candidate's fitness is
+       higher, else `(False, None)`.
+
+    Acceptance and fitness come from the archive's latest results and never from OpenEvolve's stored metrics. A call
+    makes at most one estimate per elite and one for the candidate. The function never raises, and on any error it
+    logs a warning and returns `(False, None)`, which OpenEvolve accepts in every state.
+
+    Args:
+        snapshot: OpenEvolve's `PopulationSnapshot` (`programs`, `islands`, `archive`, and `archive_limit` are read).
+        candidate: The program's `ProgramState`, already in its island (`id`, `code`, and `metadata` are read).
+        estimate: A function returning the archive's estimate of a program text.
+
+    Returns:
+        Whether to add the candidate, and the id of the elite it replaces or None.
+    """
+    try:
+        if candidate.id in snapshot.archive:
+            return False, None
+        island = candidate.metadata["island"]
+        share = max(1, int(snapshot.archive_limit) // max(1, len(snapshot.islands)))
+        standings: dict[str, tuple[bool, float]] = {}
+
+        def standing(program_id: str) -> tuple[bool, float]:
+            if program_id not in standings:
+                standings[program_id] = _standing(estimate, snapshot.programs[program_id].code)
+            return standings[program_id]
+
+        def island_of(program_id: str) -> Any:
+            return snapshot.programs[program_id].metadata.get("island")
+
+        own = sorted(program_id for program_id in snapshot.archive if island_of(program_id) == island)
+        members = snapshot.islands[island] if 0 <= island < len(snapshot.islands) else frozenset()
+        stale = [program_id for program_id in own if program_id not in members or not standing(program_id)[0]]
+        if stale:
+            return True, stale[0]
+        if len(own) < share:
+            if len(snapshot.archive) < int(snapshot.archive_limit):
+                return True, None
+            groups: dict[Any, list[str]] = {}
+            for program_id in sorted(snapshot.archive):
+                if island_of(program_id) != island:
+                    groups.setdefault(island_of(program_id), []).append(program_id)
+            if not groups:
+                return False, None
+            largest = min(groups.values(), key=lambda elites: (-len(elites), min(elites)))
+            return True, min(largest, key=lambda program_id: (standing(program_id)[1], program_id))
+        weakest = min(own, key=lambda program_id: (standing(program_id)[1], program_id))
+        if _standing(estimate, candidate.code)[1] > standing(weakest)[1]:
+            return True, weakest
+        return False, None
+    except Exception:
+        logger.warning("Deciding the elite list failed; the program does not join it.", exc_info=True)
+        return False, None
+
+
+def choose_island(
+    *,
+    pending: Sequence[int],
+    structures: Sequence[str],
+    open_now: Collection[str] | None,
+    assigned: Sequence[int],
+) -> int:
+    """The island that gets the next iteration.
+
+    Among the islands whose structure is in `open_now`, the island with the fewest pending iterations is chosen, then
+    the one with the fewest iterations assigned in this run, then the one with the lowest index. Every island counts
+    as open when `open_now` is None (the service did not answer) or gives no island's structure.
+
+    Args:
+        pending: The number of pending iterations of each island, by island index.
+        structures: The structure of each island, by island index.
+        open_now: The structures that still have a candidate to evaluate, or None.
+        assigned: The number of iterations assigned to each island in this run, by island index.
+
+    Returns:
+        The island index.
+    """
+    islands = list(range(len(pending)))
+    candidates = [] if open_now is None else [
+        island for island in islands if island < len(structures) and structures[island] in open_now
+    ]
+
+    def order(island: int) -> tuple[int, int, int]:
+        return pending[island], assigned[island] if island < len(assigned) else 0, island
+
+    return min(candidates or islands, key=order)
+
+
+@dataclass
+class IslandSelector:
+    """The island selector of a run, which asks the service for the open structures at each iteration.
+
+    The selector never raises. Any error, and any reply without `"structures"`, counts as no answer, under which
+    every island is open. It logs one line at INFO level when the structure of an island first drops out of the
+    service's answer.
+
+    Attributes:
+        structures: The structure of each island, by island index.
+        open_structures: A function returning the service's reply to the `open` operation.
+        assigned: The number of iterations assigned to each island in this run.
+    """
+
+    structures: Sequence[str]
+    open_structures: Callable[[], Mapping[str, Any]]
+    assigned: list[int] = field(default_factory=list)
+    _closed: set[str] = field(default_factory=set, init=False, repr=False)
+
+    def __call__(self, context: Any) -> int:
+        try:
+            pending = list(context.pending_counts)
+        except Exception:
+            pending = [0] * len(self.structures)
+        if len(self.assigned) < len(pending):
+            self.assigned.extend([0] * (len(pending) - len(self.assigned)))
+        try:
+            reply = self.open_structures()
+            open_now = None if "structures" not in reply else {str(item) for item in reply["structures"]}
+        except Exception:
+            logger.warning("The evaluation service did not answer which structures are open.", exc_info=True)
+            open_now = None
+        if open_now is not None:
+            for structure in dict.fromkeys(self.structures):
+                if structure not in open_now and structure not in self._closed:
+                    self._closed.add(structure)
+                    logger.info("Structure %r has no candidate left to evaluate; its islands get no further "
+                                "iteration.", structure)
+        try:
+            island = choose_island(pending=pending, structures=self.structures, open_now=open_now,
+                                   assigned=self.assigned)
+        except Exception:
+            logger.warning("Choosing an island failed; the iteration goes to island 0.", exc_info=True)
+            island = 0
+        if island < len(self.assigned):
+            self.assigned[island] += 1
+        return island
+
+
+def migration_due(*, snapshot: Any, structures: Sequence[str]) -> bool:
+    """Whether programs migrate now: by OpenEvolve's interval, and only when a structure has two islands.
+
+    The interval is OpenEvolve's own trigger, i.e., the largest island generation is at least `migration_interval`
+    past the generation of the last migration. Both counters are in OpenEvolve's checkpoints, so a resumed run
+    continues from them. The function keeps no state and never raises, and on any error it logs a warning and
+    returns False.
+
+    Args:
+        snapshot: OpenEvolve's `PopulationSnapshot` (`generations`, `last_migration_generation`, and
+            `migration_interval` are read).
+        structures: The structure of each island, by island index.
+
+    Returns:
+        The decision.
+    """
+    try:
+        if len(set(structures)) == len(structures):
+            return False
+        return max(snapshot.generations) - snapshot.last_migration_generation >= snapshot.migration_interval
+    except Exception:
+        logger.warning("Deciding whether programs migrate failed; they do not migrate now.", exc_info=True)
+        return False
+
+
+def migration_moves(*, snapshot: Any, structures: Sequence[str], estimate: Estimate) -> list[tuple[str, int]]:
+    """The moves of one migration, each a program id and its target island.
+
+    The islands of one structure, in index order, form a ring. For each structure with two or more islands, each
+    island sends its program with the highest fitness (on a tie, the lowest id) among those that are not migrant copies
+    and that the archive accepts with a positive fitness, to the next island of the ring. An island without such a
+    program sends nothing, and a structure with one island is in no move. The function never raises, and on any
+    error it logs a warning and returns no move.
+
+    Args:
+        snapshot: OpenEvolve's `PopulationSnapshot` (`islands` and `programs` are read).
+        structures: The structure of each island, by island index.
+        estimate: A function returning the archive's estimate of a program text.
+
+    Returns:
+        The moves.
+    """
+    try:
+        rings: dict[str, list[int]] = {}
+        for island, structure in enumerate(structures):
+            rings.setdefault(structure, []).append(island)
+        moves: list[tuple[str, int]] = []
+        for ring in rings.values():
+            if len(ring) < 2:
+                continue
+            for position, island in enumerate(ring):
+                best: tuple[float, str] | None = None
+                for program_id in snapshot.islands[island]:
+                    program = snapshot.programs.get(program_id)
+                    if program is None or program.metadata.get("migrant"):
+                        continue
+                    accepted, fitness = _standing(estimate, program.code)
+                    if not accepted or fitness <= 0.0:
+                        continue
+                    if best is None or fitness > best[0] or (fitness == best[0] and program_id < best[1]):
+                        best = (fitness, program_id)
+                if best is not None:
+                    moves.append((best[1], ring[(position + 1) % len(ring)]))
+        return moves
+    except Exception:
+        logger.warning("Choosing the programs of a migration failed; no program migrates.", exc_info=True)
+        return []
 
 
 def latest_checkpoint(output_dir: str | Path) -> str | None:
@@ -173,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
     require_openevolve()
     from openevolve.api import run_evolution
     from openevolve.controller import EvolutionFailedError
-    from openevolve.population import PopulationStrategy
+    from openevolve.population import ArchiveDecision, MigrationMove, PopulationStrategy
 
     run_dir = Path(arguments[0])
     address = os.environ[ADDRESS_ENV]
@@ -185,7 +416,12 @@ def main(argv: list[str] | None = None) -> int:
     def estimate(code: str) -> Mapping[str, Any]:
         return call(address, authkey, {"op": "estimate", "program": code})
 
+    selector = IslandSelector(structures=structures, open_structures=lambda: call(address, authkey, {"op": "open"}))
+
     strategy = PopulationStrategy(
+        archive=lambda snapshot, candidate: ArchiveDecision(
+            *archive_decision(snapshot=snapshot, candidate=candidate, estimate=estimate),
+        ),
         admit=lambda snapshot, candidate, island: admit_program(
             snapshot=snapshot,
             candidate=candidate,
@@ -199,7 +435,11 @@ def main(argv: list[str] | None = None) -> int:
             incumbent=incumbent,
             estimate=estimate,
         ),
-        migration_due=lambda snapshot: False,
+        migration_due=lambda snapshot: migration_due(snapshot=snapshot, structures=structures),
+        migrate=lambda snapshot: [
+            MigrationMove(program_id=program, target_island=island)
+            for program, island in migration_moves(snapshot=snapshot, structures=structures, estimate=estimate)
+        ],
     )
     config_path = run_dir / "config.yaml"
     iterations = int(yaml.safe_load(config_path.read_text(encoding="utf-8"))["max_iterations"])
@@ -212,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
         "output_dir": str(output_dir),
         "cleanup": False,
         "population_strategy": strategy,
+        "island_selector": selector,
     }
     checkpoint = latest_checkpoint(output_dir)
     try:

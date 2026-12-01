@@ -1,7 +1,7 @@
 """Angular Steering argument validation."""
 import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import ClassVar, Literal
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.internals.data import ContrastivePairs, as_contrastive_pairs
@@ -49,6 +49,8 @@ class AngularSteeringArgs(BaseArgs):
         from_position: Required when `token_scope == "from_position"`.
         angle_radians: Resolved rotation angle in radians (computed in `__post_init__`).
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("data",)
 
     # steering plane source (provide exactly one)
     steering_vector: SteeringVector | None = None

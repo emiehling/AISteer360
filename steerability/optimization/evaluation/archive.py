@@ -4,13 +4,13 @@ The archive stores candidates and their results in the store (`candidates` and `
 on them. It generates nothing. Results are append-only versions, and a search engine's population is a working copy
 of the archive, which is authoritative. `ArchiveView` is the part a proposer may see, i.e., per candidate its id,
 structure, values, status, stage, reason, fitness, and summary, and nothing item-level, together with whether a new
-structural fit may run (`fits_open`).
+structural fit may run (`fits_open`) and the findings of the run with their facts (`findings`, `facts`).
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from steerability.algorithms.core.store import StoreIntegrityError
@@ -56,10 +56,15 @@ class ArchiveView:
         fits_open: Whether a new structural fit (a training or a merge) may run now. A view from
             `StudySession.view` sets it from the session's limits on structural fits. When it is false, a candidate
             that needs a new structural fit comes back with the reason `budget` and is not recorded.
+        findings: The findings of the run (`StudySession(findings=...)`), which an engine reads through the channel
+            (`optimization/findings/channel.py`). No stage of an evaluation reads them.
+        facts: The facts of the findings, i.e., the values of their fit sources by digest, resolved at `start`.
     """
 
     entries: tuple[ArchiveEntry, ...]
     fits_open: bool = True
+    findings: tuple[Any, ...] = ()
+    facts: Mapping[str, Any] = field(default_factory=dict)
 
     def __iter__(self) -> Iterator[ArchiveEntry]:
         return iter(self.entries)

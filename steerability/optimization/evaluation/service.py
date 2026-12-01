@@ -10,6 +10,8 @@ JSON object (never a pickled object). The operations are:
 - `{"op": "estimate", "program": <text>}`: the archive's latest result of the candidate, as
   `{"known", "accepted", "fitness", "candidate_id", "structure"}` (the last two are None for a program that does not
   parse or bind).
+- `{"op": "open"}`: `{"structures": [...]}`, the structures that still have a candidate to evaluate
+  (`open_structures` on the session's view).
 - `{"op": "ping"}`: an empty reply.
 
 Evaluations run one at a time. Over the socket, once the reply of an evaluation is sent, the service starts the
@@ -48,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 from steerability.algorithms.core.recipe import RecipeError
 from steerability.optimization.evaluation.result import compact
 from steerability.optimization.search.description import rejection_digest, shorten
+from steerability.optimization.search.population import open_structures
 
 if TYPE_CHECKING:
     from steerability.optimization.evaluation.evaluator import Partial
@@ -120,10 +123,10 @@ class EvaluationService:
     Evaluations run one at a time (a lock is held around each), and each operation passes the session the deadline
     `time.monotonic() + stage_deadline_seconds`. Over the socket, the service keeps the lock after it sends the reply
     of an evaluation, while the session starts its next round when the current one is complete
-    (`StudySession.advance`). Estimates and pings do not wait for a running evaluation. A program that does not
-    parse, or a candidate that does not bind, gets a `combined_score` of 0.0 with the reason `invalid` and the error
-    message as an artifact, and nothing is recorded. The service keeps the messages of the last three programs that
-    could not be evaluated (each cut at 200 characters), since they are not in the archive.
+    (`StudySession.advance`). Estimates, the open structures, and pings do not wait for a running evaluation. A
+    program that does not parse, or a candidate that does not bind, gets a `combined_score` of 0.0 with the reason
+    `invalid` and the error message as an artifact, and nothing is recorded. The service keeps the messages of the last
+    three programs that could not be evaluated (each cut at 200 characters), since they are not in the archive.
 
     Args:
         session: The started session.
@@ -274,6 +277,8 @@ class EvaluationService:
             return {}
         if operation == "estimate":
             return self._estimate(str(request.get("program", "")))
+        if operation == "open":
+            return {"structures": list(open_structures(study=self.session.study, view=self.session.view()))}
         if operation in EVALUATIONS:
             return self._evaluate(operation, str(request.get("program", "")))
         return {"error": f"Unknown operation {operation!r}."}

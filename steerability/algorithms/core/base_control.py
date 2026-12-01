@@ -116,6 +116,18 @@ class BaseControl(ABC):
         """
         return ()
 
+    def steer_rollouts(self) -> int | None:
+        """The largest number of completions this instance's steer may ask its session for, or None.
+
+        None means that the control declares no bound. The unit is the one a scoped session counts, i.e., the items
+        of a generation call times its `n`. The default is 0 for a control whose steer access is below
+        `ModelAccess.ROLLOUTS`, since its session refuses to generate, and None for any other.
+
+        Returns:
+            The bound, or None.
+        """
+        return 0 if self.steer_access() < ModelAccess.ROLLOUTS else None
+
     def export_state(self) -> dict[str, Any]:
         """Steer-time state to persist when freezing, keyed by logical name.
 

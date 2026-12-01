@@ -2,14 +2,22 @@
 Base argument validation for steering method configuration.
 """
 from dataclasses import dataclass
-from typing import Any, Mapping, TypeVar
+from typing import Any, ClassVar, Mapping, TypeVar
 
 T = TypeVar("T", bound="BaseArgs")
 
 
 @dataclass
 class BaseArgs:
-    """Base class for all method's args classes."""
+    """Base class for all method's args classes.
+
+    Attributes:
+        data_fields: The names of the arguments through which examples reach the control, i.e., data that it fits on
+            and examples that it shows to the model. `check_resources` reads them to tell whether every dataset of a
+            study's space is one whose benchmark items are declared. The default names none.
+    """
+
+    data_fields: ClassVar[tuple[str, ...]] = ()
 
     @classmethod
     def validate(cls: type[T], _init_data: Any | None = None, **kwargs) -> T:

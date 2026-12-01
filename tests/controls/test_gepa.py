@@ -512,3 +512,63 @@ class TestGEPASessionOnlySteer:
         gepa.steer(model=None, tokenizer=tokenizer, session=ScriptedSession(fake_generate, tokenizer=tokenizer))
         assert gepa.memory is not None
         assert len(gepa.memory["instruction"]) > 0
+
+
+class _ReflectionModel:
+    """A reflection model of its own, which generates outside the steering session."""
+
+    device = torch.device("cpu")
+
+    def __init__(self):
+        self.calls = 0
+
+    def generate(self, input_ids, attention_mask=None, **gen_kwargs):
+        self.calls += 1
+        return torch.cat([input_ids, torch.full((input_ids.size(0), 2), 5, dtype=torch.long)], dim=1)
+
+
+class TestGEPARolloutBound:
+    """The declared bound (`steer_rollouts`) against what the fit asks a scoped session for."""
+
+    def _steer(self, **options):
+        from steerability.algorithms.core.execution.access import ModelAccess
+        from steerability.algorithms.core.execution.session_utils import ScopedSession
+        from tests.utils.runtime_helpers import ScriptedSession
+        from tests.utils.tiny_models import wordlevel_tokenizer
+
+        tokenizer = wordlevel_tokenizer()
+
+        def fake_generate(input_ids=None, attention_mask=None, **gen_kwargs):
+            return torch.cat([input_ids, torch.full((input_ids.size(0), 2), 4, dtype=torch.long)], dim=1)
+
+        settings = {
+            "seed_instruction": "seed instruction",
+            "train_set": [{"input": text} for text in ("the cat", "the dog", "the mat", "a cat", "a dog", "a mat")],
+            "row_scorer": lambda out, row: 0.0,
+            "seed": 0,
+            "gen_kwargs": {"max_new_tokens": 2, "do_sample": False},
+            "proposer_gen_kwargs": {"max_new_tokens": 2, "do_sample": False},
+            **options,
+        }
+        if settings.get("reflection_lm") is not None:
+            settings["reflection_tokenizer"] = tokenizer
+        gepa = GEPA(**settings)
+        scoped = ScopedSession(ScriptedSession(fake_generate, tokenizer=tokenizer), "GEPA", ModelAccess.ROLLOUTS)
+        gepa.steer(model=None, tokenizer=tokenizer, session=scoped)
+        return gepa, scoped
+
+    def test_the_declared_bound_covers_what_the_fit_asks_for(self):
+        below, scoped = self._steer(budget=2, pareto_set_size=4, minibatch_size=2)
+        assert scoped.completions == below.steer_rollouts() == 4
+        on_task, scoped = self._steer(budget=10, pareto_set_size=2, minibatch_size=2)
+        assert 10 < scoped.completions <= on_task.steer_rollouts()
+        reflection = _ReflectionModel()
+        own, scoped = self._steer(budget=10, pareto_set_size=2, minibatch_size=2, reflection_lm=reflection)
+        assert reflection.calls > 0 and scoped.completions == 10 <= own.steer_rollouts()
+
+    def test_a_given_memory_declares_no_rollouts(self):
+        from steerability.algorithms.input_control.common.memory.text import TextMemory
+
+        gepa = GEPA(seed_instruction="x", train_set=[{"input": "a"}], row_scorer=lambda out, row: 0.0,
+                    memory=TextMemory(slots={"instruction": "be formal"}))
+        assert gepa.steer_rollouts() == 0

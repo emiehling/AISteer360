@@ -828,21 +828,22 @@ class Template(_Described):
         """The template's axes keyed by axis key, in entry order, then by the path of the first member."""
         return dict(self._axes)
 
-    def bind(self, assignment: Mapping[str, Any]) -> Template:
-        """Replace ranges with values.
+    def member_values(self, assignment: Mapping[str, Any]) -> dict[str, Any]:
+        """The value of each member path that an assignment binds.
 
-        Keys are member paths, or the key of a shared axis bound with a position index (discrete
-        axis) or a fraction in [0, 1] (continuous axis).
+        A member path maps to its value. The key of a shared axis, bound with a position index (discrete axis) or a
+        fraction in [0, 1] (continuous axis), gives the value of each of its members. The values are not checked
+        against their ranges (`bind` checks them).
 
         Args:
-            assignment: Mapping from path or axis key to value.
+            assignment: Mapping from path or axis key to value, as `bind` accepts it.
 
         Returns:
-            A template with the bound ranges replaced.
+            Mapping from member path to value.
 
         Raises:
-            RecipeError: If a path has no range, a value is outside its range, or a shared axis
-                is bound in part or at differing positions (the message gives the path or key).
+            RecipeError: If a path has no range, a shared axis is unknown or bound with a value that is not a
+                position index or a fraction, or a path is bound both directly and through its axis.
         """
         values: dict[str, Any] = {}
         for key, value in assignment.items():
@@ -861,6 +862,25 @@ class Template(_Described):
                 if key not in self._ranges:
                     raise RecipeError(f"{key}: the template has no range at this path.")
                 values[key] = value
+        return values
+
+    def bind(self, assignment: Mapping[str, Any]) -> Template:
+        """Replace ranges with values.
+
+        Keys are member paths, or the key of a shared axis bound with a position index (discrete
+        axis) or a fraction in [0, 1] (continuous axis), as `member_values` reads them.
+
+        Args:
+            assignment: Mapping from path or axis key to value.
+
+        Returns:
+            A template with the bound ranges replaced.
+
+        Raises:
+            RecipeError: If a path has no range, a value is outside its range, or a shared axis
+                is bound in part or at differing positions (the message gives the path or key).
+        """
+        values = self.member_values(assignment)
 
         for path, value in values.items():
             member = self._ranges[path][3]

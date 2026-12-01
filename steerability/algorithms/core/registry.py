@@ -1,9 +1,9 @@
-"""
-Discovers steering methods at import‑time for cli reference.
+"""Discovers steering methods at import time and maps each to its method key.
 
-Methods inside the toolkit tree are found by crawling the category packages for
-`STEERING_METHOD` exports. A control class defined in another package registers itself with
-`register_method`.
+Recipes, templates, and `.spipe` bundles specify a control by its key `"<category>_control/<name>"`,
+which this registry resolves to the control class and its `Args` dataclass. Methods inside the
+toolkit tree are found by crawling the category packages for `STEERING_METHOD` exports. A control
+class defined in another package registers itself with `register_method`.
 """
 import logging
 from importlib import import_module

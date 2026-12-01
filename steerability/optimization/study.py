@@ -54,6 +54,9 @@ TABLES = (
         created_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS held_out_uses (study_id TEXT NOT NULL, benchmark_name TEXT NOT NULL,
         held_out_id TEXT NOT NULL, resolved_id TEXT NOT NULL, used_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS advice (study_id TEXT NOT NULL, finding TEXT NOT NULL, structure TEXT NOT NULL,
+        path TEXT NOT NULL, facts TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (study_id, finding, structure, path, facts))""",
 )
 
 _FLOAT_SETTINGS = (
@@ -208,7 +211,9 @@ class Study:
         seed: The base seed of every draw (pools, batches, proposers).
         settings: The study's settings.
         searched: The keys of ordered axes that the proposer searches.
-        fit_item_ids: Mapping from benchmark id to the items used as fit data, which must be in neither pool.
+        fit_item_ids: Mapping from benchmark id to the items used as fit data, which must be items of the benchmark
+            and in neither pool, with the items that share a group with them. `Resources.fit_item_ids` computes it
+            from a record of the study's data.
     """
 
     name: str

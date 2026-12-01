@@ -8,11 +8,14 @@ Engine paths run against a fake backend registered by monkeypatching
 import gc
 import os
 import weakref
+from dataclasses import dataclass
+from typing import ClassVar
 
 import pytest
 import torch
 from transformers import AutoModelForCausalLM
 
+from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.core.execution import (
     BackendSpec,
     Capability,
@@ -23,7 +26,13 @@ from steerability.algorithms.core.execution import (
     PreparedPrompt,
     Requirements,
 )
+from steerability.algorithms.core.execution.params import GenerationParams
+from steerability.algorithms.core.protocol import Protocol
+from steerability.algorithms.core.recipe import Recipe, entry
+from steerability.algorithms.core.registry import REGISTRY, register_method
 from steerability.algorithms.core.steering_pipeline import SteeringPipeline
+from steerability.algorithms.core.store import Store
+from steerability.algorithms.core.sweeps import PipelineFactory
 from steerability.algorithms.input_control.base import InputControl
 from steerability.algorithms.output_control.base import OutputControl
 from steerability.algorithms.structural_control.base import StructuralControl
@@ -82,7 +91,9 @@ class FakeEngineSession:
         )
 
     def generate(self, items, params, *, cancel_token=None):
-        raise AssertionError("steer-phase mocks do not generate")
+        if not type(self._backend).generates:
+            raise AssertionError("steer-phase mocks do not generate")
+        return [None] * len(items)
 
     def score(self, items, params, *, cancel_token=None):
         raise AssertionError("steer-phase mocks do not score")
@@ -94,6 +105,7 @@ class FakeEngineBackend:
     instances: list = []
     events: list = []
     capture_fails: bool = False
+    generates: bool = False
     boot_observer = None
 
     def __init__(self, spec, artifacts=()):
@@ -133,6 +145,7 @@ class FakeEngineBackend:
         cls.instances = []
         cls.events = []
         cls.capture_fails = False
+        cls.generates = False
         cls.boot_observer = None
 
 
@@ -313,6 +326,190 @@ class _FailOnceSessionInput(_SessionInput):
 def _engine_spec(model_dir, **engine_kwargs) -> BackendSpec:
     options = {"hook_plugin": True, **({"engine_kwargs": engine_kwargs} if engine_kwargs else {})}
     return BackendSpec(kind="vllm", model=model_dir, options=options)
+
+
+@dataclass
+class RolloutMemoryArgs(BaseArgs):
+    """Arguments of `RolloutMemory`.
+
+    Attributes:
+        seed: The fit's one input.
+        memory: A fitted memory, which makes the control fit nothing.
+        rollouts: The completions the fit asks its session for.
+        bound: The completions the fit declares (`steer_rollouts`).
+        fail: Whether the fit raises an error after it asked for its completions.
+    """
+
+    seed: int = 0
+    memory: str | None = None
+    rollouts: int = 0
+    bound: int | None = None
+    fail: bool = False
+
+
+class RolloutMemory(InputControl):
+    """A control that fits a memory through the session, as GEPA does without `memory=`."""
+
+    Args = RolloutMemoryArgs
+    fits: ClassVar[list] = []
+
+    def steer_access(self):
+        return ModelAccess.FACTS if self.args.memory is not None else ModelAccess.ROLLOUTS
+
+    def steer_fits(self):
+        return () if self.args.memory is not None else (("RolloutMemory", "direction"),)
+
+    def fit_identity(self):
+        return None if self.args.memory is not None else {"seed": self.seed}
+
+    def steer_rollouts(self):
+        return 0 if self.args.memory is not None else self.args.bound
+
+    def steer(self, model=None, tokenizer=None, session=None, **kwargs):
+        if self.args.memory is None:
+            RolloutMemory.fits.append(self)
+            if self.args.rollouts:
+                session.generate([None] * self.args.rollouts, GenerationParams())
+            if self.args.fail:
+                raise RuntimeError("the fit failed")
+            self.memory = f"memory-{self.seed}"
+
+    def export_state(self):
+        return {} if self.args.memory is not None or self.memory is None else {"memory": self.memory}
+
+    def frozen_form(self, state):
+        return "input_control/rollout_memory", {"seed": self.seed, "memory": state["memory"]}
+
+    def adapt(self, input_ids, runtime_kwargs=None):
+        return input_ids
+
+
+@pytest.fixture
+def rollout_memory():
+    """Register `RolloutMemory` and `_ModuleOutput` for one test and clear the record of fits."""
+    register_method(category="input", name="rollout_memory", control_cls=RolloutMemory, args_cls=RolloutMemoryArgs)
+    register_method(category="output", name="module_output", control_cls=_ModuleOutput, args_cls=None)
+    RolloutMemory.fits = []
+    try:
+        yield RolloutMemory
+    finally:
+        REGISTRY["input_control"].pop("rollout_memory", None)
+        REGISTRY["output_control"].pop("module_output", None)
+
+
+def _memory_recipe(seed: int = 1, **args) -> Recipe:
+    return Recipe(entries=(entry(RolloutMemory, seed=seed, **args), entry(_ModuleOutput)))
+
+
+def _engine_factory(model_dir, store) -> PipelineFactory:
+    return PipelineFactory(Protocol.create(model_dir, backend=_engine_spec(model_dir)), store=store, device_map=None)
+
+
+class TestPrepareOnAnEngine:
+
+    def test_a_fit_on_the_session_is_stored_after_it_ran_and_not_before(
+        self, fake_engine, model_dir, rollout_memory, tmp_path,
+    ):
+        store = Store.open(tmp_path / "store")
+        factory = _engine_factory(model_dir, store)
+        recipe = _memory_recipe()
+        try:
+            factory.prepare(recipes=[recipe])
+            with factory.steered(recipe=recipe) as steered:
+                resolved = steered.resolved_id
+        finally:
+            factory.release()
+        assert len(RolloutMemory.fits) == 1
+        assert store.get_resolution(factory.protocol.id, recipe.id) == resolved
+
+    def test_a_second_factory_on_the_store_reuses_the_session_fit(
+        self, fake_engine, model_dir, rollout_memory, tmp_path,
+    ):
+        store = Store.open(tmp_path / "store")
+        recipe = _memory_recipe()
+        first = _engine_factory(model_dir, store)
+        try:
+            first.prepare(recipes=[recipe])
+            with first.steered(recipe=recipe) as steered:
+                resolved = steered.resolved_id
+        finally:
+            first.release()
+        second = _engine_factory(model_dir, store)
+        try:
+            with second.steered(recipe=recipe) as steered:
+                assert steered.resolved_id == resolved
+        finally:
+            second.release()
+        assert len(RolloutMemory.fits) == 1
+
+    def test_the_factory_counts_the_rollouts_of_a_fit_once(self, fake_engine, model_dir, rollout_memory, tmp_path):
+        fake_engine.generates = True
+        store = Store.open(tmp_path / "store")
+        recipe = _memory_recipe(rollouts=5)
+        first = _engine_factory(model_dir, store)
+        try:
+            first.prepare(recipes=[recipe])
+            with first.steered(recipe=recipe):
+                pass
+        finally:
+            first.release()
+        second = _engine_factory(model_dir, store)
+        try:
+            with second.steered(recipe=recipe):
+                pass
+        finally:
+            second.release()
+        assert (first.stats.fit_rollouts, second.stats.fit_rollouts) == (5, 0)
+
+    def test_a_steer_that_raises_is_still_counted(self, fake_engine, model_dir, rollout_memory, tmp_path):
+        fake_engine.generates = True
+        factory = _engine_factory(model_dir, Store.open(tmp_path / "store"))
+        try:
+            with pytest.raises(RuntimeError, match="the fit failed"):
+                with factory.steered(recipe=_memory_recipe(rollouts=3, fail=True)):
+                    pass
+        finally:
+            factory.release()
+        assert factory.stats.fit_rollouts == 3
+
+    def test_a_control_that_generates_without_a_bound_is_reported_once(
+        self, fake_engine, model_dir, rollout_memory, monkeypatch, caplog,
+    ):
+        import steerability.algorithms.core.steering_pipeline as pipeline_module
+
+        monkeypatch.setattr(pipeline_module, "_REPORTED_ROLLOUTS", set())
+        fake_engine.generates = True
+        with caplog.at_level("INFO", logger="steerability.algorithms.core.steering_pipeline"):
+            for seed in (1, 2):
+                pipeline = SteeringPipeline(controls=[RolloutMemory(seed=seed, rollouts=3)],
+                                            backend=_engine_spec(model_dir))
+                pipeline.steer()
+                assert pipeline.fit_rollouts == 3
+        lines = [record for record in caplog.records if "declares no bound" in record.getMessage()]
+        assert len(lines) == 1 and "RolloutMemory" in lines[0].getMessage()
+
+    def test_a_control_that_exceeds_its_bound_is_warned_about(
+        self, fake_engine, model_dir, rollout_memory, monkeypatch, caplog,
+    ):
+        import steerability.algorithms.core.steering_pipeline as pipeline_module
+
+        monkeypatch.setattr(pipeline_module, "_REPORTED_ROLLOUTS", set())
+        fake_engine.generates = True
+        with caplog.at_level("WARNING", logger="steerability.algorithms.core.steering_pipeline"):
+            for seed, rollouts in ((1, 3), (2, 1), (3, 4)):
+                control = RolloutMemory(seed=seed, rollouts=rollouts, bound=1)
+                SteeringPipeline(controls=[control], backend=_engine_spec(model_dir)).steer()
+        warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"
+                    and "more than the 1 it declares" in record.getMessage()]
+        assert len(warnings) == 1 and "3 completions" in warnings[0]
+
+    def test_fit_staged_returns_the_controls_it_steered(self, fake_engine, model_dir):
+        session_input, module_output = _SessionInput(), _ModuleOutput()
+        pipeline = SteeringPipeline(controls=[session_input, module_output], backend=_engine_spec(model_dir))
+        staged = pipeline.fit_staged()
+        assert len(staged) == 1 and staged[0] is module_output
+        in_process = SteeringPipeline(model_name_or_path=model_dir, controls=[_SessionInput(), _ModuleOutput()])
+        assert in_process.fit_staged() == []
 
 
 class TestPhasePartition:

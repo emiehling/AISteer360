@@ -11,7 +11,7 @@ The test tree is organized by area:
 - `tests/internals/` covers the `core/internals` substrate and probes
 - `tests/evaluation/` covers the Inspect AI evaluation stack (provider, collator, solver, scorer adapter, suite, runner)
 - `tests/optimization/` covers the optimization package (studies, structure expansion, statistics, evaluation, search
-  phases and engines, the OpenEvolve engine, weight changes, and certification)
+  phases and engines, the OpenEvolve engine, weight changes, findings, the record of fit data, and certification)
 - `tests/utils/` holds shared test utilities
 
 ## Executing tests

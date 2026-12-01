@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Callable, ClassVar, Literal
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.input_control.common.memory.text import TextMemory
@@ -17,6 +17,8 @@ class PRewriteArgs(BaseArgs):
       - `"inference"` (PRewrite-I): generate one rewrite greedily.
       - `"search"` (PRewrite-S): sample `k_candidates` rewrites, score each on `dev_set`, keep the best.
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("dev_set", "training_seeds")
 
     initial_instruction: str = field(
         metadata={"help": "Seed instruction to rewrite."},

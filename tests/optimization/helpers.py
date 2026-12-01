@@ -22,13 +22,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from steerability.algorithms.core.fits import weights_context
+from steerability.algorithms.core.fits import source_digest, weights_context
 from steerability.algorithms.core.identity import content_id
 from steerability.algorithms.core.product_fit import ProductFitTimeout
 from steerability.algorithms.core.protocol import Protocol
 from steerability.algorithms.core.recipe import Choice, Interval, Recipe, Template, entry
 from steerability.algorithms.core.store import ItemRow, Store
-from steerability.algorithms.core.sweeps import Steered
+from steerability.algorithms.core.sweeps import FactoryStats, Steered
 from steerability.algorithms.input_control.system_prompt.control import SystemPrompt
 from steerability.algorithms.state_control.caa.control import CAA
 from steerability.algorithms.structural_control.base import StructuralControl
@@ -211,7 +211,12 @@ class StubFactory:
 
     A recipe's structural fit is its weights context when that is not `"base"`, and the fit counts as stored once the
     factory has prepared or steered a recipe with that context (`fitted_weights`). A context in `slow_weights` runs
-    past any time limit (`fit_seconds`), which raises `ProductFitTimeout` and is recorded in `timeouts`.
+    past any time limit (`fit_seconds`), which raises `ProductFitTimeout` and is recorded in `timeouts`. A fit
+    source resolves to the value the test set for its digest in `source_values`, and each call of `resolve_sources`
+    records the digests it was given in `resolved`. A fit by rollouts is given by `rollout_fit`, a function from a
+    recipe to `(fit key, declared completions or None, spent completions)` or None. Its declared completions are
+    pending (`pending_fit_rollouts`) until the factory has prepared or steered a recipe with that key, which adds
+    its spent completions to `stats.fit_rollouts` once.
     """
 
     def __init__(self, protocol: Protocol) -> None:
@@ -223,6 +228,29 @@ class StubFactory:
         self.slow_weights: set[str] = set()
         self.timeouts: list[str] = []
         self.released = False
+        self.source_values: dict[str, Any] = {}
+        self.resolved: list[list[str]] = []
+        self.stats = FactoryStats()
+        self.rollout_fit: Callable[[Recipe], tuple[str, int | None, int] | None] | None = None
+        self.rollouts_fitted: set[str] = set()
+        self.rollout_queries = 0
+
+    def _rollout_fits(self, recipes) -> list[tuple[str, int | None, int]]:
+        if self.rollout_fit is None:
+            return []
+        return [fit for recipe in recipes if (fit := self.rollout_fit(recipe)) is not None]
+
+    def pending_fit_rollouts(self, *, recipes) -> dict[str, int]:
+        self.rollout_queries += 1
+        return {
+            key: bound for key, bound, _ in self._rollout_fits(list(recipes))
+            if bound and key not in self.rollouts_fitted
+        }
+
+    def resolve_sources(self, *, sources) -> list[Any]:
+        digests = [source_digest(source) for source in sources]
+        self.resolved.append(digests)
+        return [self.source_values[digest] for digest in digests]
 
     def pending_structural_fits(self, *, recipes) -> frozenset[str]:
         return frozenset(weights_context(recipe=recipe) for recipe in recipes) - {"base"} - self.fitted_weights
@@ -233,6 +261,10 @@ class StubFactory:
         self._fit(recipes=recipes, fit_seconds=fit_seconds)
 
     def _fit(self, *, recipes, fit_seconds) -> None:
+        for key, _, spent in self._rollout_fits(recipes):
+            if key not in self.rollouts_fitted:
+                self.rollouts_fitted.add(key)
+                self.stats.fit_rollouts += spent
         for recipe in recipes:
             weights = weights_context(recipe=recipe)
             if weights in self.slow_weights and weights not in self.fitted_weights and fit_seconds is not None:
@@ -268,6 +300,25 @@ class FixedProposer(BaseProposer):
 
     def tell(self, candidate, result):
         self.told.append((candidate, result))
+
+
+class FixedFinding:
+    """A finding about the entries of some methods (CAA by default) that gives fixed statements and needs no fact."""
+
+    name = "fixed"
+    version = "1"
+    reference = "https://example.org/fixed"
+    limits = "Synthetic."
+
+    def __init__(self, *statements, methods=("state_control/caa",)) -> None:
+        self.statements = statements
+        self.methods = tuple(methods)
+
+    def needs(self, *, method, arguments):
+        return {}
+
+    def advise(self, *, arguments, facts):
+        return list(self.statements)
 
 
 def caa_template(multiplier_range=None, *, layer_id: Any = 1, data: Any = None, **args) -> Template:

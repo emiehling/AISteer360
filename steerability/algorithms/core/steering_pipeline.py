@@ -84,6 +84,27 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_REPORTED_ROLLOUTS: set[tuple[str, str]] = set()
+
+
+def _report_rollouts(*, control: Any, completions: int) -> None:
+    """Log once per control class and process a steer that generated without a bound or past its bound."""
+    declared = getattr(control, "steer_rollouts", None)
+    bound = declared() if callable(declared) else None
+    name = type(control).__name__
+    if completions and bound is None and (name, "unbounded") not in _REPORTED_ROLLOUTS:
+        _REPORTED_ROLLOUTS.add((name, "unbounded"))
+        logger.info(
+            "%s asked its session for %d completions while it steered and declares no bound (steer_rollouts), so a "
+            "limit on generations cannot hold this fit back before it runs.", name, completions,
+        )
+    elif bound is not None and completions > bound and (name, "exceeded") not in _REPORTED_ROLLOUTS:
+        _REPORTED_ROLLOUTS.add((name, "exceeded"))
+        logger.warning(
+            "%s asked its session for %d completions while it steered, more than the %d it declares "
+            "(steer_rollouts).", name, completions, bound,
+        )
+
 
 def _split_generated_tokens(total: int | None, num_rows: int) -> list[int | None]:
     """Split a rollout-token total evenly across `num_rows` rows, remainder on the first.
@@ -310,6 +331,8 @@ class SteeringPipeline:
     _backends: dict = field(init=False, default_factory=dict, repr=False)
     _structural_artifacts: tuple = field(init=False, default=(), repr=False)
     _lowered_state: dict = field(init=False, default_factory=dict, repr=False)
+    # the completions that steer steps asked their scoped sessions for since the count was last taken
+    fit_rollouts: int = field(init=False, default=0, repr=False)
 
     structural_controls: list[StructuralControl] = field(init=False)
     input_controls: list[InputControl] = field(init=False)
@@ -988,7 +1011,7 @@ class SteeringPipeline:
 
         return build_spipe(self, freeze=freeze, model_ref=model_ref, protocol=protocol, certificate=certificate)
 
-    def fit_staged(self) -> None:
+    def fit_staged(self) -> list:
         """Run `check()` and only the steer steps whose venue is `"stage"`.
 
         The stage loads a temporary in-process model, steers the stage-venued controls on it, and
@@ -996,6 +1019,10 @@ class SteeringPipeline:
         pipeline is not steered afterwards. `PipelineFactory.prepare` calls this so that fits that
         need the stage run before an engine boots and land in the active fit cache. On the Hugging
         Face backend no step stages, so the call only runs the check.
+
+        Returns:
+            The controls whose steer ran on the stage, in steer order. The list is empty on the
+            Hugging Face backend and for a plan without a staged step.
 
         Raises:
             UnsupportedPipelineError: If any enabled control is unsupported at the generate phase.
@@ -1005,12 +1032,13 @@ class SteeringPipeline:
             report.raise_for("generate")
             spec = self._resolve_backend_spec(self.backend)
             if spec.kind == "huggingface" or not report.plan.stages:
-                return
+                return []
             self._resolve_client_tokenizer(spec)
             controls = self._enabled_controls()
             steps = {id(control): step for control, step in zip(controls, report.plan.steps)}
             stage_controls = [control for control in controls if steps[id(control)].venue == "stage"]
             self._run_stage(spec, stage_controls, steps, {})
+            return stage_controls
 
     def _enabled_controls(self) -> list:
         """Enabled controls in global steer order (structural, input, state, output)."""
@@ -1031,11 +1059,17 @@ class SteeringPipeline:
         structural controls thread the model. On an engine session no in-process model exists
         and the argument is None. A caller-supplied `session` keyword overrides the scoped
         session. A returned `nn.Module` replaces the pipeline model for subsequent controls.
+
+        The completions the steer asked the scoped session for are added to `fit_rollouts`, also
+        when the steer raises an error. A control that asked for completions and declares no bound
+        (`steer_rollouts` is None) is logged once per class and process at INFO level, and one that
+        asked for more than its bound at WARNING level.
         """
         steer_fn = getattr(control, "steer", None)
         if not callable(steer_fn):
             return
         kwargs = steer_kwargs
+        scoped: ScopedSession | None = None
         if "session" not in kwargs:
             scoped = ScopedSession(venue_session, type(control).__name__, access)
             kwargs = {**kwargs, "session": scoped}
@@ -1043,7 +1077,12 @@ class SteeringPipeline:
         control_name = type(control).__name__
         logger.info("Steering %s (access=%s).", control_name, access.name.lower())
         started = time.monotonic()
-        maybe_new_model = steer_fn(model, tokenizer=self.tokenizer, **kwargs)
+        try:
+            maybe_new_model = steer_fn(model, tokenizer=self.tokenizer, **kwargs)
+        finally:
+            if scoped is not None:
+                self.fit_rollouts += scoped.completions
+                _report_rollouts(control=control, completions=scoped.completions)
         logger.info("Steered %s in %.1fs.", control_name, time.monotonic() - started)
         if isinstance(maybe_new_model, nn.Module):
             self.model = maybe_new_model

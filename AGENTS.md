@@ -69,7 +69,8 @@ steerability/
 │   │   └── common/             # building blocks: drivers, processors, scorers, values, criteria, kv_cache,
 │   │                            # candidates
 │   └── structural_control/      # load_checkpoint/ and load_lora/ (artifact loaders; frozen forms of trained
-│       └── wrappers/            # structural controls); wrappers/: trl/ (sft, dpo, grpo, apo) and mergekit/
+│       └── wrappers/            # structural controls); wrappers/: trl/ (sft, dpo, grpo, apo, and facts.py with
+│                                # the fit sources DataBits and AdapterShapes) and mergekit/
 ├── spipe/                       # .spipe serialization: SPipe, manifest format, value codec,
 │                                # content-addressed artifact store, freeze orchestration
 ├── backends/                    # huggingface/ (HFBackend, ExclusiveSession); vllm/ (VLLMBackend, VLLMServeBackend)
@@ -82,7 +83,8 @@ steerability/
 │   ├── runner.py                # SteeringEval (points x trials x benchmarks), samples_frame, runs_frame
 │   └── plotting.py              # summary-frame plots over runs_frame output (optional `eval` extra)
 ├── optimization/                # constrained search over steering pipelines; study.py (Study, Constraint, Settings,
-│   │                            # Candidate); space.py (structures, optional, one_of, Slot, check_space); layered:
+│   │                            # Candidate); space.py (structures, optional, one_of, Slot, check_space,
+│   │                            # advise_space); resources.py (Resource, Resources, check_resources); layered:
 │   │                            # measurement <- evaluation <- search, release
 │   ├── measurement/             # pools.py (PoolSplit, split_items, check_pools, held-out ledger), stats.py (Paired,
 │   │                            # the decision rules, look sizes), evidence.py (baseline, design variance, sizes,
@@ -90,11 +92,16 @@ steerability/
 │   ├── evaluation/              # plan.py, result.py, archive.py, evaluator.py and calibration.py (stages, not
 │   │                            # public), session.py (StudySession), service.py (EvaluationService)
 │   ├── search/                  # engine.py (SearchEngine), loop.py (SearchPhase, run_study), population.py
-│   │                            # (initial_population, trained_values), description.py (candidate documents,
-│   │                            # descriptions for a language model, the rejection digest), proposers/
-│   │                            # (BaseProposer, grid.py, random.py, agent.py), openevolve.py (OpenEvolveEngine) and
+│   │                            # (initial_population, trained_values, candidate_count, open_structures),
+│   │                            # description.py (candidate documents, descriptions for a language model, the
+│   │                            # rejection digest, describe_advice), proposers/ (BaseProposer, grid.py,
+│   │                            # random.py, agent.py, advised.py), openevolve.py (OpenEvolveEngine) and
 │   │                            # _openevolve_controller.py (the only modules that import openevolve)
-│   └── release/                 # certify.py (certification on held-out items, certificates, bundles)
+│   ├── release/                 # certify.py (certification on held-out items, certificates, bundles)
+│   └── findings/                # contract.py (Finding, Statement, Advice), channel.py (sources_at, resolve_facts,
+│                                # advise_template, place, fact_sources, advice, moved, preferred_candidate),
+│                                # lora_capacity.py (LoRACapacity and its arithmetic), record.py (record_advice,
+│                                # load_advice, finding_report)
 └── utils/                       # tokenization, rendering, thinking, optional-dependency guard, verbosity
                                  # (opt-in package logging)
 
@@ -520,11 +527,13 @@ loaded.steer()
 Evaluation measures recipes item by item under one measurement protocol (optional `eval` extra for Inspect). A
 `Protocol` (`algorithms/core/protocol.py`) fixes the base model and revision, tokenizer, load arguments, backend, fit
 policy, provider options, generate defaults, seed, and package versions; its `id` scopes every stored rollout and
-evidence row, and its `fit_context_id` (no provider, decoding, or seed) scopes every cached fit. Pipelines are
-`Recipe`s or `Template`s (`algorithms/core/recipe.py`): a template's args may contain `Choice`, `Interval`, or `Text`
-ranges, ranges naming one `axis` move together, and `expand` enumerates (grid) or samples (random) points. `BASELINE`
-is the empty recipe. A recipe's `id` comes from each method's `Args` dataclass, so key order, explicit defaults,
-entry names, disabled entries, and cross-category order do not change it.
+evidence row, and its `fit_context_id` (no provider, decoding, or seed) scopes every cached fit. Pipelines are `Recipe`s
+or `Template`s (`algorithms/core/recipe.py`): a template's args may contain `Choice`, `Interval`, or `Text` ranges,
+ranges naming one `axis` move together, and `expand` enumerates (grid) or samples (random) points. `Template.bind`
+replaces ranges with values, and `Template.member_values` gives the value of each member path that an assignment binds
+(a shared axis key gives the values of its members). `BASELINE` is the empty recipe. A recipe's `id` comes from each
+method's `Args` dataclass, so key order, explicit defaults, entry names, disabled entries, and cross-category order do
+not change it.
 
 ```python
 from steerability.algorithms.core.protocol import Protocol, ProviderOptions
@@ -572,6 +581,12 @@ than trained again, and the control then declares `ModelAccess.FACTS`.
 `PipelineFactory(protocol, store=...)` steers recipes in their fit cache, shares the base model, pools engine backends,
 and runs a batch's fits up front (`prepare`). It fits each pending product alone, in a pipeline of its own, before
 anything else of the recipe. Every pipeline it yields and every other fit of the recipe then runs on stored products.
+On an engine backend, `prepare` runs the staged steps of each recipe before an engine boots
+(`SteeringPipeline.fit_staged`, which returns the controls it steered) and stores the fits of those controls. A fit
+whose step runs on the engine's session is stored when the recipe is steered. `PipelineFactory.resolve_sources`
+resolves fit sources on the unsteered base model through the fit cache of the weights context `"base"`. Stored values
+are returned without a model, and otherwise the engines are released, the base model is loaded, every source is
+resolved, and the model is dropped, so no recipe is steered on a model a source ran on.
 With a time limit (`fit_seconds` of `prepare` and `steered`), a product whose structural entries a new interpreter can
 rebuild is fitted in a child process, which is stopped at the limit (`ProductFitTimeout`, in
 `algorithms/core/product_fit.py`). The child receives the store's root, the protocol's identity, and the entries as a
@@ -632,6 +647,25 @@ of callables, the pools, the axes, the benchmark names, that every structural co
 product to store, and that the protocol's backend can run every structure, before any model work.
 `check_space(space=..., protocol=...)` (`optimization/space.py`) gives the structures a backend cannot run, with the
 messages of `preflight`, so that a study can be built from the others.
+
+A finding (`optimization/findings/`) is a published result about the values of a control's arguments. Its `needs`
+gives the fit sources (facts) it wants about an entry, whose arguments are given with their defaults filled in, or
+None when it says nothing about the entry, and its `advise` returns `Statement`s, each a value with a range (compared
+by ratio with `log`) or a verdict (`fits`). Facts are resolved on the base model with `PipelineFactory.resolve_sources`,
+so only the first structural entry of a template is asked (later entries are fitted on other weights).
+`advise_space(space=..., findings=..., factory=...)` binds every range at its default position and returns one
+`Advice` per finding and path, i.e., the statement placed on the values the path offers (`prefer`, `values`,
+`offered`), the binding it was asked at (`bound`, `at`), and the finding's id, reference, and limits; `Advice.line()`
+is its text. `LoRACapacity` points the rank of an `SFT` LoRA entry at the rank whose capacity equals the size of the
+training data in bits under the base model, from the facts `DataBits` and `AdapterShapes`
+(`structural_control/wrappers/trl/facts.py`). The TRL wrapper measures both with the trainer it would train with
+(`SFTTrainerMixin.data_bits`, `TRLMixin.adapter_shapes`), and their identities give the TRL or PEFT version. In a run,
+`StudySession(findings=...)` (and `run_study(findings=...)`) resolves the facts of every binding of the discrete
+ranges (`fact_sources`) at `start`, before the baseline, and records the advice at each structure's default candidate
+in the `advice` table (`findings/record.py`, keyed by study, finding, structure, path, and the digests of the facts).
+The view gives the findings and facts (`ArchiveView.findings`, `ArchiveView.facts`), and no stage of an evaluation
+reads them. Findings are not part of the study's identity. `finding_report` sets each recorded piece of advice next
+to what the archive holds for its path.
 
 ```python
 from steerability.optimization import Constraint, Study, optional, split_items, structures
@@ -715,15 +749,20 @@ chosen on. Results are memoized by candidate id, and a `budget` or `timeout` rej
 rows stay). A training or merge whose product the store does not contain is a structural fit, and `admit_fits` counts
 the distinct ones against `max_structural_fits` and an allowance's `structural_fits`. A candidate that needs a fit
 beyond them gets `budget` without exhausting the session. A phase with `structural_fits=0` therefore searches on stored
-products only. `StudySession.view()` is the archive's view with `fits_open`, i.e., whether one more structural fit is
-within the limits. `max_fit_seconds` (of `StudySession` and `run_study`) limits each training in a child process, and a
-training stopped at the limit records its candidate as `fit_failed`. A later candidate with the same training then fails
-at once. Once `settings.round_candidates` candidates are recorded in a round, `StudySession.advance` starts a new round
-with new batches and re-scores the best accepted results. The session calls it at the start of `screen` and
-`plan_finalists`, `run_study` after the initial candidates and after each phase, and `EvaluationService` once it has
-sent the reply of an evaluation. The call whose result completed a round therefore returns before the re-scoring starts.
-`plan_finalists()` spreads the finalists over levels and selects previously unevaluated search items for each one, and
-`finalists(plan)` measures their levels again on exactly those items.
+products only. The session's `generations` counts model calls, i.e., the rows of measurements and the completions that
+fits ask their sessions for (`FactoryStats.fit_rollouts`, read around `fit` and the steer of a measured recipe), and
+`max_generations` and an allowance's `generations` limit both. `admit_fits` also reserves the completions that pending
+fits declare (`PipelineFactory.pending_fit_rollouts`) until they have run, and a candidate whose fits do not fit into
+what is left gets `budget`. A trainer's own generations are not counted. `StudySession.view()` is the archive's view
+with `fits_open`, i.e., whether one more structural fit is within the limits. `max_fit_seconds` (of `StudySession` and
+`run_study`) limits each training in a child process, and a training stopped at the limit records its candidate as
+`fit_failed`. A later candidate with the same training then fails at once. Once `settings.round_candidates` candidates
+are recorded in a round, `StudySession.advance` starts a new round with new batches and re-scores the best accepted
+results. The session calls it at the start of `screen` and `plan_finalists`, `run_study` after the initial candidates
+and after each phase, and `EvaluationService` once it has sent the reply of an evaluation. The call whose result
+completed a round therefore returns before the re-scoring starts. `plan_finalists()` spreads the finalists over levels
+and selects previously unevaluated search items for each one, and `finalists(plan)` measures their levels again on
+exactly those items.
 
 A search engine (`SearchEngine`, `search/engine.py`) proposes candidates and sees only the `ArchiveView` of
 `session.view()` (per candidate the id, values, status, stage, reason, fitness, and a summary of search-pool aggregates,
@@ -741,13 +780,22 @@ begins from `initial_population` (`search/population.py`), i.e., per structure i
 archive, then the initial candidates, then one candidate composed from the best values of other structures, then
 `Study.default_candidate`. A later phase therefore begins from what earlier phases found. `OpenEvolveEngine`
 (`search/openevolve.py`, `optimize` extra) runs OpenEvolve in a subprocess with one island per member of the initial
-population. An island's system message describes its own structure and the goal (`search/description.py`). Its
-population admits accepted candidates of that structure once each and keeps one per level bin, and programs do not
-migrate between islands. `AgentProposer` (`search/proposers/agent.py`) asks a language model with tools (`describe`,
-`archive`, `lookup`, `note`, and `propose`) for each batch, i.e., one episode per `ask`. An episode begins from
+population of each structure that still has a candidate to evaluate (`open_structures`). An island selector gives each
+iteration to an island whose structure is open, as the service's `open` operation reports, and the engine stops the
+subprocess when no island's structure is open. An island's system message describes its own structure and the goal
+(`search/description.py`). Its population admits accepted candidates of that structure once each and keeps one per level
+bin. Programs migrate only between the islands of one structure (`migration_due`, `migration_moves`). Every
+`migration_interval` generations, each island sends its best accepted program that is not a migrant copy to the next
+island of its structure. Each island keeps at most its share of OpenEvolve's elite list (`archive_decision`), and an
+elite whose candidate the archive no longer accepts is replaced at the island's next admission. `AgentProposer`
+(`search/proposers/agent.py`) asks a language model with tools (`describe`, `archive`, `lookup`, `note`, and `propose`,
+and `consult` when the view has findings) for each batch, i.e., one episode per `ask`. An episode begins from
 `<run_dir>/notes.md` and the view only. A run therefore resumes from its run directory and store, and the model's tool
 calls are data that nothing executes. The service's replies and the agent's `archive` tool list rejections with the same
-function (`rejection_digest`).
+function (`rejection_digest`). With findings on the view, a structure without results begins at the advised values
+(`initial_population` through `preferred_candidate`), an island's system message and the agent's `describe` contain the
+advice (`describe_advice`), and `AdvisedProposer` (`search/proposers/advised.py`) proposes the advised value and the
+other values of the advised range.
 
 `certify` (`release/certify.py`) records the finalist plan before it measures any finalist, and it records the ordered
 finalists before it reads any held-out item. It refuses held-out items that another study already used (unless
@@ -794,6 +842,11 @@ class MyMethodArgs(BaseArgs):
         if self.strength <= 0:
             raise ValueError("strength must be positive.")
 ```
+
+An `Args` class whose arguments carry examples (data the control fits on, or examples it shows to the model) lists
+them in its class attribute `data_fields`, e.g., `data_fields: ClassVar[tuple[str, ...]] = ("data",)`, which
+`check_resources` reads. `tests/core/test_data_fields.py` checks that a field whose name or annotation looks like
+data is listed.
 
 `control.py` subclasses the category base and sets `Args = MyMethodArgs`. The base constructor validates the args and
 promotes every field to an instance attribute (`self.strength`), so the control class defines no `__init__` of its
@@ -863,7 +916,10 @@ your `steer()` a session scoped to that rung (and the model itself only at `modu
 since structural controls thread the model) and arranges residency: on an engine backend, module-level steps
 run on a temporary in-process model that is freed before the engine starts, with exported artifacts as the handoff.
 Do not hold the model past `steer()` unless your generate phase requires `IN_PROCESS_TORCH`. Generate- and
-score-phase requirements are unchanged.
+score-phase requirements are unchanged. A control whose steer generates through its session declares the largest
+number of completions it asks for in `steer_rollouts()` (None for no bound, the default at `rollouts` and above).
+The scoped session counts the completions a steer asks for, the pipeline sums them in `fit_rollouts`, and a study
+session holds back a fit whose declared completions do not fit into its limit on generations.
 
 A control whose steer step produces fits or other state must also say how it freezes into a `.spipe`, through four
 methods:
@@ -1122,7 +1178,11 @@ Rules that hold regardless of task:
 19. In a study, a decision is never judged on the items it was made on, and nothing item-level reaches a proposer.
     `Result.summary` and `ArchiveView` contain numbers and short enumerated strings computed from search-pool
     aggregates, no function in `optimization/search/` receives item text or item-level rows, and held-out items are
-    read only by `certify`, after the finalists are recorded.
+    read only by `certify`, after the finalists are recorded. Fit items are declared in `Study.fit_item_ids`, which
+    `Resources.fit_item_ids` computes from a record of the study's data, and neither pool contains a fit item or an
+    item that shares a group with one. A finding reads templates, the base model, and fit data, and no pool item,
+    evidence, or archive. What reaches a language model from a finding is its statement (a path, values of its range,
+    the numbers it was computed from, its id, reference, and limits), and no dataset text.
 20. Under a fit cache, the fit of a structural control runs once per fit key. Its product is stored in the store's
     artifacts, and every later steer installs the stored product.
 21. `PipelineFactory.steered` yields only pipelines whose structural products were installed from the store. No

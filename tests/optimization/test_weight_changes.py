@@ -26,7 +26,7 @@ from steerability.optimization.evaluation.session import StudySession
 from steerability.optimization.release.certify import certificate_weights, certify
 from steerability.optimization.search.loop import SearchPhase, run_study
 from steerability.optimization.search.openevolve import parse, program_text, system_message
-from steerability.optimization.search.population import is_trained, trained_values
+from steerability.optimization.search.population import is_trained, open_structures, trained_values
 from steerability.optimization.search.proposers import GridProposer, RandomProposer
 from steerability.spipe.codec import EncodeContext, encode
 from tests.optimization.helpers import SMALL, FixedProposer, StubFactory, Truth, argument, build_study
@@ -209,6 +209,27 @@ def test_trained_values_lists_what_any_structure_with_the_same_training_entry_tr
     assert not is_trained(study=study, candidate=untrained, trained=trained)
     prompt_only = Candidate(structure="prompt", values={"prompt.text": "be kind"})
     assert is_trained(study=study, candidate=prompt_only, trained={})
+
+
+def test_with_fits_closed_a_structure_without_trained_values_is_closed(store):
+    study = build_study(store=store, truth=_gain, space=_training_space(Choice(values=(1e-5, 1e-4))))
+    assert open_structures(study=study, view=ArchiveView(entries=())) == ("sft", "prompt", "sft+prompt")
+    assert open_structures(study=study, view=ArchiveView(entries=(), fits_open=False)) == ("prompt",)
+
+
+def test_with_fits_closed_only_trained_values_count(store):
+    study = build_study(store=store, truth=_gain, space=_training_space(Choice(values=(1e-5, 1e-4, 1e-3))))
+    decided = [_entry(study, structure="sft", values={"sft.learning_rate": rate}, stage=5) for rate in (1e-4, 1e-3)]
+    paired = [
+        _entry(study, structure="sft+prompt", values={"sft.learning_rate": rate, "prompt.text": text}, stage=5)
+        for rate in (1e-4, 1e-3) for text in TEXTS
+    ]
+    closed = ArchiveView(entries=(*decided, *paired[:-1]), fits_open=False)
+    assert open_structures(study=study, view=closed) == ("prompt", "sft+prompt")
+    complete = ArchiveView(entries=(*decided, *paired), fits_open=False)
+    assert open_structures(study=study, view=complete) == ("prompt",)
+    reopened = ArchiveView(entries=complete.entries)
+    assert open_structures(study=study, view=reopened) == ("sft", "prompt", "sft+prompt")
 
 
 class _Recording(RandomProposer):

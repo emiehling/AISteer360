@@ -1,4 +1,9 @@
-"""A proposer that asks a language model with tools for each batch of candidates."""
+"""A proposer that asks a language model with tools for each batch of candidates.
+
+The model reads the archive through the tools `describe`, `archive`, and `lookup`, keeps notes with `note`, and ends
+an episode with `propose`. With findings on the view, it is also offered `consult`, which gives what the findings say
+about one candidate.
+"""
 from __future__ import annotations
 
 import json
@@ -9,8 +14,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from steerability.algorithms.core.recipe import RecipeError
+from steerability.optimization.findings.channel import advice, unresolved
 from steerability.optimization.search.description import (
     candidate_document,
+    describe_advice,
     describe_axes,
     describe_structure,
     describe_task,
@@ -105,6 +112,36 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+CONSULT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "consult",
+        "description": (
+            "Give what the findings say about one candidate: for each setting a finding speaks about, the value "
+            "it points to, its range, and where the candidate's own value lies."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"candidate": _CANDIDATE_SCHEMA},
+            "required": ["candidate"],
+        },
+    },
+}
+
+FINDINGS_NOTE = (
+    "Some settings have findings: published results that say where to look first. `describe` shows them, and "
+    "`consult` gives them for any candidate. The results in the archive outrank a finding."
+)
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
 def chat_model(*, llm: ChatModel | Mapping[str, Any]) -> ChatModel:
     """The function that sends an episode's messages and tools to a model and returns its reply.
 
@@ -155,17 +192,22 @@ class AgentProposer(BaseProposer):
     Each `ask(view, n)` runs episodes, i.e., conversations with the model, until one proposes at least one new valid
     candidate (at most `n`), and it runs at most `episodes_per_ask` of them. An episode ends at its proposal or when it
     reaches `max_steps` replies. Every tool call of a reply is answered, and a `propose` after the one that was taken
-    in the same reply is refused. The model has five tools:
+    in the same reply is refused. The model has five tools, and a sixth when the view has findings:
 
     - **describe**: the structures in scope, or one structure's controls and settings (`search/description.py`),
-      with the trained values of its trainings when no new training may run (`trained_values`).
+      with the trained values of its trainings when no new training may run (`trained_values`), and what the
+      findings say about its settings (`describe_advice`).
     - **archive**: the best accepted candidates and the latest rejections of a structure (`rejection_digest`).
     - **lookup**: the result of one candidate in the view.
     - **note**: text appended to `<run_dir>/notes.md`.
     - **propose**: candidates as JSON documents (`parse_document`), each bound by the study. A candidate outside
       `structures`, one that does not bind, one that is in the view, and, when no new training may run, one whose
       training has not been trained are refused, and the reply lists why.
+    - **consult**: what the findings say about one candidate (`advice`) as JSON, i.e., per advised setting the
+      candidate's value, where it lies, the value the finding points to and its range (or its verdict), and the
+      findings that lack a fact at the candidate (`unresolved`). It is offered only when the view has findings.
 
+    With findings on the view, the system message also says that findings exist and that the archive outranks them.
     An episode begins from the notes file and the view only. Its first message contains the notes, the number of
     candidates of each structure in the view, and, when the notes file does not exist yet, the initial population
     (`initial_population`) as starting points. A run therefore resumes from the run directory and the store. Each
@@ -230,12 +272,13 @@ class AgentProposer(BaseProposer):
     def _episode(self, *, view: ArchiveView, n: int) -> list[Candidate]:
         """One episode, which ends at a taken proposal or after `max_steps` replies; its messages are written."""
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_message(n=n)},
+            {"role": "system", "content": self._system_message(n=n, view=view)},
             {"role": "user", "content": self._opening(view=view, n=n)},
         ]
+        tools = [*TOOLS, CONSULT_TOOL] if view.findings else TOOLS
         proposed: list[Candidate] = []
         for _ in range(self.max_steps):
-            reply = dict(self._model(messages=messages, tools=TOOLS))
+            reply = dict(self._model(messages=messages, tools=tools))
             calls = list(reply.get("tool_calls") or [])
             assistant: dict[str, Any] = {"role": "assistant", "content": reply.get("content") or ""}
             if calls:
@@ -249,7 +292,7 @@ class AgentProposer(BaseProposer):
                 if proposed and (call.get("function") or {}).get("name") == "propose":
                     text = "A proposal of this episode was taken already, and this one is not."
                 else:
-                    text, taken = self._tool(call=call, view=view, n=n)
+                    text, taken = self._tool(call=call, view=view, n=n, tools=tools)
                     proposed = proposed or taken
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": text})
             if proposed:
@@ -259,7 +302,7 @@ class AgentProposer(BaseProposer):
         self._write_episode(messages=messages)
         return proposed
 
-    def _system_message(self, *, n: int) -> str:
+    def _system_message(self, *, n: int, view: ArchiveView) -> str:
         lines = "\n".join(f"- {describe_structure(study=self.study, structure=name)}" for name in self.structures)
         example = candidate_document(candidate=self.study.default_candidate(structure=self.structures[0]))
         paragraphs = [
@@ -270,6 +313,8 @@ class AgentProposer(BaseProposer):
             f"thing kept from one episode to the next. The episode ends when you call `propose` with up to {n} new "
             "candidates, which are then evaluated.",
         ]
+        if view.findings:
+            paragraphs.append(FINDINGS_NOTE)
         return "\n\n".join(paragraphs)
 
     def _opening(self, *, view: ArchiveView, n: int) -> str:
@@ -295,7 +340,14 @@ class AgentProposer(BaseProposer):
         paragraphs.append(f"Propose up to {n} candidates.")
         return "\n\n".join(paragraphs)
 
-    def _tool(self, *, call: Mapping[str, Any], view: ArchiveView, n: int) -> tuple[str, list[Candidate]]:
+    def _tool(
+        self,
+        *,
+        call: Mapping[str, Any],
+        view: ArchiveView,
+        n: int,
+        tools: Sequence[Mapping[str, Any]] = TOOLS,
+    ) -> tuple[str, list[Candidate]]:
         """The reply to one tool call, and the candidates it proposed (empty unless a proposal was taken)."""
         function = call.get("function") or {}
         name = function.get("name")
@@ -315,7 +367,10 @@ class AgentProposer(BaseProposer):
             return self._note(text=arguments.get("text")), []
         if name == "propose":
             return self._propose(candidates=arguments.get("candidates"), view=view, n=n)
-        return f"There is no tool {name!r}; the tools are {[tool['function']['name'] for tool in TOOLS]}.", []
+        offered = [tool["function"]["name"] for tool in tools]
+        if name == "consult" and name in offered:
+            return self._consult(candidate=arguments.get("candidate"), view=view), []
+        return f"There is no tool {name!r}; the tools are {offered}.", []
 
     def _known(self, *, structure: Any) -> str | None:
         """The reason a structure cannot be used, or None."""
@@ -338,6 +393,9 @@ class AgentProposer(BaseProposer):
             trained = describe_trained_values(trained=trained_values(study=self.study, view=view, structure=structure))
             if trained:
                 paragraphs.append(trained)
+        advised = describe_advice(study=self.study, view=view, structure=structure)
+        if advised:
+            paragraphs.append(advised)
         example = candidate_document(candidate=self.study.default_candidate(structure=structure))
         paragraphs.append(f"For instance, a candidate of this structure is {example}.")
         return "\n\n".join(paragraphs)
@@ -386,6 +444,43 @@ class AgentProposer(BaseProposer):
             "summary": dict(entry.summary),
         }
         return json.dumps(result, sort_keys=True)
+
+    def _consult(self, *, candidate: Any, view: ArchiveView) -> str:
+        try:
+            parsed = parse_document(text=json.dumps(candidate))
+        except (ValueError, TypeError) as error:
+            return f"The candidate is invalid: {error}"
+        problem = self._known(structure=parsed.structure)
+        if problem is not None:
+            return problem
+        try:
+            items = advice(study=self.study, view=view, candidate=parsed)
+            missing = unresolved(study=self.study, view=view, candidate=parsed)
+        except RecipeError as error:
+            return f"The candidate is invalid: {error}"
+        listed = []
+        for item in items:
+            record: dict[str, Any] = {
+                "path": item.path,
+                "finding": item.finding,
+                "searched": item.searched,
+                "value": _plain(item.bound),
+                "where": item.where(),
+            }
+            if item.statement.verdict:
+                record["fits"] = item.statement.fits
+            else:
+                record["points_to"] = item.statement.value
+                record["range"] = [item.statement.low, item.statement.high]
+            record.update({
+                "prefer": _plain(item.prefer),
+                "values": _plain(list(item.values)),
+                "sentence": item.sentence,
+                "reference": item.reference,
+                "limits": item.limits,
+            })
+            listed.append(record)
+        return json.dumps({"advice": listed, "missing": missing}, sort_keys=False)
 
     def _note(self, *, text: Any) -> str:
         if not isinstance(text, str) or not text.strip():
@@ -443,4 +538,4 @@ class AgentProposer(BaseProposer):
         (directory / f"{number:04d}.json").write_text(json.dumps(messages, indent=1, default=str), encoding="utf-8")
 
 
-__all__ = ["AgentProposer", "TOOLS", "chat_model"]
+__all__ = ["AgentProposer", "CONSULT_TOOL", "TOOLS", "chat_model"]

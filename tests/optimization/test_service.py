@@ -183,6 +183,24 @@ def test_replies_list_the_last_three_programs_that_could_not_be_evaluated(tmp_pa
     assert "recent_unevaluated" in _full(service, _prompt("text 1"))["artifacts"]
 
 
+def test_the_open_operation_lists_the_structures_with_candidates_left(tmp_path, space):
+    session = _session(Store.open(tmp_path / "store"), space=space)
+    service = _service(session)
+    assert service.handle({"op": "open"}) == {"structures": ["caa", "prompt"]}
+    service.handle({"op": "full", "program": program_text(session.study, Candidate("caa", {}))})
+    assert service.handle({"op": "open"}) == {"structures": ["prompt"]}
+    replies = []
+    address, authkey = service.start()
+    try:
+        with service._lock:
+            asking = threading.Thread(target=lambda: replies.append(call(address, authkey, {"op": "open"})))
+            asking.start()
+            asking.join(timeout=30)
+    finally:
+        service.stop()
+    assert replies == [{"structures": ["prompt"]}]
+
+
 def test_messages_over_the_socket_are_json(tmp_path, space):
     session = _session(Store.open(tmp_path / "store"), space=space)
     service = _service(session)

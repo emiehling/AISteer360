@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 from steerability.algorithms.core.base_args import BaseArgs
 from steerability.algorithms.input_control.common.memory.text import TextMemory
@@ -51,6 +51,8 @@ class GEPAArgs(BaseArgs):
             `pool_size`, `best_mean`, `proposed`). Opt-in; no-op when None.
         seed: Optional RNG seed for the genetic loop (sampling + minibatching).
     """
+
+    data_fields: ClassVar[tuple[str, ...]] = ("train_set",)
 
     seed_instruction: str = field(
         default="",
